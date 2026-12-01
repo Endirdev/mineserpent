@@ -94,6 +94,7 @@
   var cam = { x: 0, y: 0, zoom: 1 };
   var shake = 0, flash = 0;
   var lastKills = 0, started = 0;
+  var lastFlash = null;
   var pendingDeathKiller = null, pendingKillerId = null;
   var pendingDeathCause = null;
   var feedTimers = [];
@@ -657,7 +658,13 @@
     }
     shake *= Math.pow(0.0015, dt);
     flash *= Math.pow(0.02, dt);
-    dom.flash.style.opacity = flash.toFixed(3);
+    // only touch the DOM when the opacity actually changed — writing a style
+    // per frame is a layout/reflow hook the flash doesn't need
+    var flashCss = flash.toFixed(3);
+    if (flashCss !== lastFlash) {
+      lastFlash = flashCss;
+      dom.flash.style.opacity = flashCss;
+    }
 
     // ---- death check (events are drained above, so use what drainEvents captured)
     if (state === 'playing' && me && me.dead) {
