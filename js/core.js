@@ -276,6 +276,13 @@
   Snake.prototype.x = function () { return this.pts[0].x; };
   Snake.prototype.y = function () { return this.pts[0].y; };
 
+  // reused scratch for the per-decision steering lists: threats and bites are
+  // built and thrown away on every decision, so the objects themselves are kept
+  // module-level and only their fields are rewritten. Safe single-threadedly:
+  // steerBot never returns mid-build and holds no reference past the call.
+  var _threatPool = [];
+  var _bitePool = [];
+
   // ---------------------------------------------------------------- steering
   // Pick the safest, most profitable heading by scoring candidate angles.
   // Everything a heading needs is precomputed once per decision — threat
@@ -289,14 +296,17 @@
     var sx = s.x(), sy = s.y();
 
     // 1. nearby enemy body segments (threats), as vectors relative to the head
-    var threats = [];
+    var threats = _threatPool;
+    threats.length = 0;
     w.segGrid.each(sx, sy, scanR + 60, function (it) {
       if (it.owner === s) return;
       var tvx = it.x - sx, tvy = it.y - sy;
       var td2 = tvx * tvx + tvy * tvy;
       var lim = scanR + it.r;
       if (td2 > lim * lim) return;
-      threats.push({ vx: tvx, vy: tvy, need: 0, d2: td2, r: it.r });
+      var t = threats[threats.length] || { vx: 0, vy: 0, need: 0, d2: 0, r: 0 };
+      t.vx = tvx; t.vy = tvy; t.d2 = td2; t.r = it.r; t.need = 0;
+      threats.push(t);
     });
     // keep only the closest ones — the body is dense, the near part is what kills you
     if (threats.length > cfg.maxThreats) {
@@ -308,7 +318,8 @@
 
     // 2. food to eat (capped: a bot only weighs the handful of pellets it can reach soon).
     // each pellet collapses to a single weight times the heading dot product.
-    var bites = [];
+    var bites = _bitePool;
+    bites.length = 0;
     var scanR2 = cfg.foodScanR * cfg.foodScanR;
     w.foodGrid.each(sx, sy, cfg.foodScanR, function (fd) {
       if (bites.length >= 22) return;
@@ -316,7 +327,9 @@
       var d2f = fx0 * fx0 + fy0 * fy0;
       if (d2f < scanR2) {
         var fl = Math.sqrt(d2f) || 1;
-        bites.push({ x: fx0, y: fy0, fl: fl, w: fd.v * 26 * (1 - fl / cfg.foodScanR) / fl });
+        var b = bites[bites.length] || { x: 0, y: 0, fl: 0, w: 0 };
+        b.x = fx0; b.y = fy0; b.fl = fl; b.w = fd.v * 26 * (1 - fl / cfg.foodScanR) / fl;
+        bites.push(b);
       }
     });
 
