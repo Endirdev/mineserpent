@@ -295,6 +295,14 @@
   window.MineserpentLook0 = LOOK0;         // bench-pass pins this as its baseline
 
   var gfxLevel = 'high';
+  // every level runs a 1x backing store with image smoothing off: canvas 2D has
+  // no antialias toggle, so the 1x backing store over CSS is the honest low-cost
+  // look and keeps the frame-cost flat regardless of the display's HiDPI
+  function applyHiDPI() {
+    R.maxDpr = 1;
+    if (R.canvas) R.resize();
+    dom.gfx.textContent = 'Graphics: ' + gfxLevel;
+  }
   function setFidelity(level) {
     if (!FIDELITY[level]) level = 'high';
     gfxLevel = level;
@@ -307,7 +315,7 @@
     // change event reported, and without this mirror a level taken mid-run would
     // look like exactly that and walk back to High at the next respawn
     dom.fidelity.value = level;
-    dom.gfx.textContent = 'Graphics: ' + level;
+    applyHiDPI();
   }
   function cycleFidelity() {
     setFidelity(gfxLevel === 'high' ? 'medium' : gfxLevel === 'medium' ? 'low' : 'high');

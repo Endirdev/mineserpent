@@ -147,6 +147,10 @@
     canvas: null,
     ctx: null,
     dpr: 1,
+    // HiDPI cap: every level runs a 1x backing store (see setFidelity in main.js) —
+    // canvas 2D has no antialias toggle, so the 1x store over CSS is the honest
+    // low-cost look, and it disables image smoothing in resize()
+    maxDpr: 1,
     w: 0,
     h: 0,
     vignette: null,
@@ -174,7 +178,7 @@
     },
 
     resize: function () {
-      var dpr = Math.min(2, global.devicePixelRatio || 1);
+      var dpr = Math.min(this.maxDpr || 1, global.devicePixelRatio || 1);
       var w = this.canvas.clientWidth || global.innerWidth;
       var h = this.canvas.clientHeight || global.innerHeight;
       this.dpr = dpr;
@@ -194,6 +198,9 @@
       // at a 4K HiDPI desktop — paid per resize.
       this.vignetteBitmap = this.bakeVignette(w, h);
       this.vignette = null;
+      // setting canvas.width/height resets the context state, so re-apply the
+      // smoothing flag that matches the level
+      this.ctx.imageSmoothingEnabled = (this.maxDpr || 1) > 1;
     },
 
     bakeVignette: function (w, h) {
