@@ -147,10 +147,6 @@
     canvas: null,
     ctx: null,
     dpr: 1,
-    // HiDPI cap: 2 on High (shipped look), 1 on Medium/Low — the 1x store over
-    // CSS is the honest low-cost look on those levels, and it disables image
-    // smoothing in resize()
-    maxDpr: 2,
     w: 0,
     h: 0,
     vignette: null,
@@ -178,7 +174,7 @@
     },
 
     resize: function () {
-      var dpr = Math.min(this.maxDpr || 2, global.devicePixelRatio || 1);
+      var dpr = Math.min(2, global.devicePixelRatio || 1);
       var w = this.canvas.clientWidth || global.innerWidth;
       var h = this.canvas.clientHeight || global.innerHeight;
       this.dpr = dpr;
@@ -198,9 +194,6 @@
       // at a 4K HiDPI desktop — paid per resize.
       this.vignetteBitmap = this.bakeVignette(w, h);
       this.vignette = null;
-      // setting canvas.width/height resets the context state, so re-apply the
-      // smoothing flag that matches the level
-      this.ctx.imageSmoothingEnabled = (this.maxDpr || 2) > 1;
     },
 
     bakeVignette: function (w, h) {
