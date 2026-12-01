@@ -295,11 +295,11 @@
   window.MineserpentLook0 = LOOK0;         // bench-pass pins this as its baseline
 
   var gfxLevel = 'high';
-  // every level runs a 1x backing store with image smoothing off: canvas 2D has
-  // no antialias toggle, so the 1x backing store over CSS is the honest low-cost
-  // look and keeps the frame-cost flat regardless of the display's HiDPI
+  // High keeps HiDPI (2x) for the shipped look; Medium and Low run a 1x backing
+  // store with image smoothing off — canvas 2D has no antialias toggle, so the
+  // 1x store over CSS is the honest low-cost look
   function applyHiDPI() {
-    R.maxDpr = 1;
+    R.maxDpr = gfxLevel === 'high' ? 2 : 1;
     if (R.canvas) R.resize();
     dom.gfx.textContent = 'Graphics: ' + gfxLevel;
   }
