@@ -664,18 +664,27 @@
         ctx.globalAlpha = blinking ? 0.45 : 1;
 
         // path from head to tail, drawn between the last two physics states so
-        // motion stays smooth on displays faster than the 60Hz simulation step
+        // motion stays smooth on displays faster than the 60Hz simulation step.
+        // Off-screen points are skipped the same way the grid culls lines: a run
+        // of in-view points is one subpath, an excursion out and back is another,
+        // so the off-screen geometry is never recorded at all.
         var h0 = pts[0];
         var hx = h0.px + (h0.x - h0.px) * lp;
         var hy = h0.py + (h0.y - h0.py) * lp;
+        var pad = 40 + r;
+        var l2 = left - pad, t2 = top - pad, r2 = right + pad, b2 = bottom + pad;
         ctx.beginPath();
-        ctx.moveTo(hx, hy);
-        for (var j = 1; j < pts.length; j++) {
+        var started = false;
+        for (var j = 0; j < pts.length; j++) {
           var p = pts[j];
-          ctx.lineTo(p.px + (p.x - p.px) * lp, p.py + (p.y - p.py) * lp);
+          var ix = p.px + (p.x - p.px) * lp, iy = p.py + (p.y - p.py) * lp;
+          if (ix > l2 && ix < r2 && iy > t2 && iy < b2) {
+            if (!started) { ctx.moveTo(ix, iy); started = true; }
+            else ctx.lineTo(ix, iy);
+          } else started = false;
         }
 
-        if (s2.boost) {
+        if (s2.boost && !tiny) {
           ctx.lineWidth = 2 * r + 18;
           ctx.strokeStyle = paint.glow;
           ctx.stroke();
@@ -694,8 +703,11 @@
         // exactly as the shipped look and move only the bots, whose share of a
         // crowded screen is what makes the saving worth taking
         var mine = s2.player;
-        var windows = LK.glass && (mine || !LK.glassPlayerOnly);
-        var halo = (LK.rimGrow > 0 && (mine || !LK.rimPlayerOnly)) ? LK.rimGrow : 0;
+        // a tube narrower than ~4 device px rasterises to a single antialiased
+        // line: the dash stripes and halo are invisible there, so skip them
+        var tiny = (2 * r * this.dpr * zoom) < 4;
+        var windows = LK.glass && !tiny && (mine || !LK.glassPlayerOnly);
+        var halo = (!tiny && LK.rimGrow > 0 && (mine || !LK.rimPlayerOnly)) ? LK.rimGrow : 0;
         ctx.save();
         ctx.lineCap = 'butt';
         if (windows) ctx.setLineDash(this.dashFor(band));
