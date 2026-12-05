@@ -159,7 +159,10 @@ input:focus, select:focus { outline: 2px solid rgba(123, 255, 176, 0.4); }
 #dead .grid b { font-size: 22px; }
 #dead p { color: var(--dim); }
 
-@media (max-width: 720px) {
+/* narrow (portrait phone) or short (landscape phone): both get the compact
+   treatment — the leaderboard drops to two rows there, hidden while dead
+   (see isMobile in js/main.js) */
+@media (max-width: 720px), (max-height: 500px) {
   /* the menu card is taller than a small viewport: scroll it, starting from
      the top instead of centering and clipping the Play button away */
   #menu, #dead {

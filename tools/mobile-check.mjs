@@ -17,8 +17,9 @@ const chrome = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 const out = process.argv[2] || '/tmp/opencode/mobile-shots';
 mkdirSync(out, { recursive: true });
 
-// [width, height, label] — aspect/orientation combos chosen to stress the
-// existing 720px-wide breakpoint and its menu card
+// [width, height, label] — aspect/orientation combos chosen to stress both
+// halves of the mobile trigger (max-width 720px, max-height 500px): the
+// wide-phone is desktop-width but phone-short, the tablet stays desktop
 const VIEWPORTS = [
   [390, 844, 'tall-phone'],
   [360, 640, 'small-phone'],
@@ -27,6 +28,7 @@ const VIEWPORTS = [
   [844, 390, 'wide-phone'],
 ];
 
+let allProblems = 0;
 const browser = await puppeteer.launch({
   executablePath: chrome,
   headless: true,
@@ -72,6 +74,7 @@ for (const [w, h, label] of VIEWPORTS) {
     const kids = ['stats', 'board-panel', 'feed', 'bottom', 'hud-foot'];
     const out = { innerW: window.innerWidth, innerH: window.innerHeight };
     out.scrollW = document.documentElement.scrollWidth;
+    out.rows = document.querySelectorAll('#board .row').length;
     out.els = {};
     for (const id of kids) {
       const el = document.getElementById(id);
@@ -91,12 +94,36 @@ for (const [w, h, label] of VIEWPORTS) {
   }
 
   await tab.screenshot({ path: join(out, `${label}-game.png`) });
+
+  // kill the player: on mobile viewports the board panel must hide while
+  // dead, on desktop it must stay (the death card covers the screen there)
+  const mobileView = w <= 720 || h <= 500;
+  await tab.evaluate(`window.MineserpentGame.kill();`);
+  await new Promise(r => setTimeout(r, 700));   // updateHud runs every 12 frames
+  const deadPanel = await tab.evaluate(`(() => {
+    const p = document.getElementById('board-panel');
+    return { flagged: p.classList.contains('hidden'), gone: p.offsetParent === null };
+  })()`);
+  await tab.screenshot({ path: join(out, `${label}-game-dead.png`) });
   await tab.close();
+
+  const boardProblems = [];
+  if (mobileView) {
+    if (play.rows !== 2) boardProblems.push(`mobile board has ${play.rows} rows, expected 2`);
+    if (!deadPanel.gone) boardProblems.push('board panel still visible while dead on mobile');
+  } else {
+    if (play.rows < 10) boardProblems.push(`desktop board has ${play.rows} rows, expected 10+`);
+    if (deadPanel.flagged) boardProblems.push('board panel hidden while dead on desktop, expected it to stay');
+  }
 
   console.log(`\n=== ${label}  (${w}x${h}) ===`);
   console.log(`menu: card ${menu.cardW.toFixed(0)}x${menu.cardH.toFixed(0)}, skins right ${menu.skinsRight.toFixed(0)}, h1 ${menu.h1W.toFixed(0)}px, scroll ${menu.scrollW}x${menu.scrollH}`);
   if (problems.length) problems.forEach(p => console.log(`  !! ${p}`)); else console.log('  menu layout OK');
   if (playProblems.length) playProblems.forEach(p => console.log(`  !! ${p}`)); else console.log('  game HUD OK');
-  console.log(`  shots: ${join(out, `${label}-menu.png`)}  ${join(out, `${label}-game.png`)}`);
+  if (boardProblems.length) boardProblems.forEach(p => console.log(`  !! ${p}`));
+  else console.log(`  board OK (${mobileView ? 'mobile: 2 rows, hidden while dead' : 'desktop: ' + play.rows + ' rows, stays while dead'})`);
+  console.log(`  shots: ${join(out, `${label}-menu.png`)}  ${join(out, `${label}-game.png`)}  ${join(out, `${label}-game-dead.png`)}`);
+  allProblems += problems.length + playProblems.length + boardProblems.length;
 }
 await browser.close();
+process.exit(allProblems ? 1 : 0);

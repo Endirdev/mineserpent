@@ -12,7 +12,7 @@
   function el(id) { return document.getElementById(id); }
   var canvas = el('game');
   var dom = {
-    menu: el('menu'), hud: el('hud'), dead: el('dead'), board: el('board'),
+    menu: el('menu'), hud: el('hud'), dead: el('dead'), board: el('board'), boardPanel: el('board-panel'),
     minimap: el('minimap'), feed: el('feed'), flash: el('flash'),
     name: el('name'), skins: el('skins'), difficulty: el('difficulty'),
     play: el('play'), again: el('again'), mute: el('mute'), music: el('music'), menuMusic: el('menu-music'),
@@ -392,22 +392,50 @@
   }
 
   // ------------------------------------------------------------- hud
+  // the mobile trigger mirrors the comma-joined media query in styles.css:
+  // narrow (portrait phone) or short (landscape phone) viewports get the
+  // compact HUD — a two-row leaderboard, hidden while dead. Read at HUD rate
+  // (5 Hz), so a rotation is picked up without a resize listener.
+  function isMobile() {
+    return window.innerWidth <= 720 || window.innerHeight <= 500;
+  }
+
+  // the player's own row when they sit outside the visible board: the same
+  // markup the board rows use, with the .you highlight
+  function youRowHtml(rank) {
+    return '<div class="row you"><span class="rk">' + rank + '</span><span class="nm">' +
+      escapeHtml(me.name) + '</span><span class="len">' + Math.round(me.score) + '</span></div>';
+  }
+
   var hudTick = 0;
   function updateHud() {
     hudTick++;
     if (hudTick % 12 !== 0) return;
-    var board = world.leaderboard(10);
-    var html = '';
+    var mobile = isMobile();
+    // on mobile the panel hides while dead: the death card is up, and the
+    // board only ever shows two rows of other people's ranks behind it
+    dom.boardPanel.classList.toggle('hidden', mobile && me && me.dead);
+    // mobile shows two rows: first place, and your place unless you are in
+    // the top two (first place fills the other slot with second)
+    var board = world.leaderboard(mobile ? 2 : 10);
+    var rows = [];
     for (var i = 0; i < board.length; i++) {
       var b = board[i];
-      html += '<div class="row' + (b.player ? ' you' : '') + '"><span class="rk">' + (i + 1) +
-        '</span><span class="nm">' + escapeHtml(b.name) + '</span><span class="len">' + b.mass + '</span></div>';
+      rows.push('<div class="row' + (b.player ? ' you' : '') + '"><span class="rk">' + (i + 1) +
+        '</span><span class="nm">' + escapeHtml(b.name) + '</span><span class="len">' + b.mass + '</span></div>');
     }
-    if (me && !me.dead && world.rank(me) > 10) {
-      html += '<div class="row you"><span class="rk">' + world.rank(me) + '</span><span class="nm">' +
-        escapeHtml(me.name) + '</span><span class="len">' + Math.round(me.score) + '</span></div>';
+    var myRank = (me && !me.dead) ? world.rank(me) : 0;
+    if (mobile) {
+      // the board is [first, second]: outside the top two, the second slot
+      // becomes yours
+      if (myRank > 2) {
+        if (rows.length > 1) rows.pop();
+        rows.push(youRowHtml(myRank));
+      }
+    } else if (myRank > 10) {
+      rows.push(youRowHtml(myRank));
     }
-    dom.board.innerHTML = html;
+    dom.board.innerHTML = rows.join('');
 
     var topMass = board.length ? board[0].mass : 1;
     dom.topfill.style.width = Math.min(100, (me && !me.dead ? me.mass / topMass : 0) * 100).toFixed(1) + '%';
