@@ -52,6 +52,12 @@
   var MARK_WASH_F = [], MARK_WASH_M = [], MARK_WASH_R = [];
   var MARK_NUM = [[], [], [], [], [], [], [], [], [], []];
 
+  // the per-frame draw list of snakes, same reused-array pattern as the marks
+  // lists above, so drawSnakes allocates nothing per frame; the mass sort is a
+  // named function instead of a closure rebuilt every frame
+  var SNAKE_LIST = [];
+  function byMassDesc(a, b) { return b.mass - a.mass; }
+
   // paint strings shared by every cell/frame; built from LOOK at boot. LOOK is a
   // frozen settings table, so deriving these once is safe.
   function buildPaints(LK) {
@@ -643,14 +649,15 @@
       ctx.lineCap = 'round';
 
       // draw small snakes last so the big ones sit behind them
-      var list = [];
+      var list = SNAKE_LIST;
+      list.length = 0;
       for (var i = 0; i < world.snakes.length; i++) {
         var s = world.snakes[i];
         if (s.dead) continue;
         if (!this.inView(s.pts, left, top, right, bottom)) continue;
         list.push(s);
       }
-      list.sort(function (a, b) { return b.mass - a.mass; });
+      list.sort(byMassDesc);
 
       var LK = this.LOOK;
       // nameplate font is the same for every snake in a frame — build it once
@@ -662,6 +669,12 @@
         var pts = s2.pts, r = s2.r, paint = skinPaint(s2.skin, LK);
         var blinking = s2.grace > 0 && (Math.floor(s2.grace * 8) % 2 === 0);
         ctx.globalAlpha = blinking ? 0.45 : 1;
+        // a tube narrower than ~4 device px rasterises to a single antialiased
+        // line: the boost glow, the dash stripes and the halo are invisible
+        // there, so skip all three. Declared here because the boost stroke
+        // below reads it — further down the hoisted var was still undefined,
+        // so the guard always passed and tiny boosters paid the extra stroke
+        var tiny = (2 * r * this.dpr * zoom) < 4;
 
         // path from head to tail, drawn between the last two physics states so
         // motion stays smooth on displays faster than the 60Hz simulation step.
@@ -703,9 +716,6 @@
         // exactly as the shipped look and move only the bots, whose share of a
         // crowded screen is what makes the saving worth taking
         var mine = s2.player;
-        // a tube narrower than ~4 device px rasterises to a single antialiased
-        // line: the dash stripes and halo are invisible there, so skip them
-        var tiny = (2 * r * this.dpr * zoom) < 4;
         var windows = LK.glass && !tiny && (mine || !LK.glassPlayerOnly);
         var halo = (!tiny && LK.rimGrow > 0 && (mine || !LK.rimPlayerOnly)) ? LK.rimGrow : 0;
         ctx.save();
