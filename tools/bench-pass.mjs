@@ -115,11 +115,11 @@ for (const key of pick) {
           background: function () { screenSpace(); ctx.fillStyle = '#050a18'; ctx.fillRect(0, 0, WW, HH); },
           grid: function () { worldSpace(); R.drawGrid(ctx, w, left, top, right, bottom, zoom); },
           sweeper: function () { worldSpace(); R.drawSweeper(ctx, w, left, top, right, bottom, zoom); },
-          boundary: function () { worldSpace(); R.drawBoundary(ctx, w, zoom); },
+          boundary: function () { worldSpace(); R.drawBoundary(ctx, w, left, top, right, bottom, zoom); },
           food: function () { worldSpace(); R.drawFood(ctx, w, left, top, right, bottom, zoom); },
           snakes: function () { worldSpace(); R.drawSnakes(ctx, w, left, top, right, bottom, zoom, 1); },
           overlay: function () { worldSpace(); R.drawSweeperOverlay(ctx, w, left, top, right, bottom, zoom); },
-          effects: function () { worldSpace(); R.drawEffects(ctx, w, zoom); },
+          effects: function () { worldSpace(); R.drawEffects(ctx, w, left, top, right, bottom, zoom); },
           vignette: function () {
             screenSpace();
             // the painter blits the baked sheet; R.vignette is null once the bake

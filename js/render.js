@@ -242,11 +242,11 @@
 
       this.drawGrid(ctx, world, left, top, right, bottom, zoom);
       this.drawSweeper(ctx, world, left, top, right, bottom, zoom);
-      this.drawBoundary(ctx, world, zoom);
+      this.drawBoundary(ctx, world, left, top, right, bottom, zoom);
       this.drawFood(ctx, world, left, top, right, bottom, zoom);
       this.drawSnakes(ctx, world, left, top, right, bottom, zoom, lp);
       this.drawSweeperOverlay(ctx, world, left, top, right, bottom, zoom);
-      this.drawEffects(ctx, world, zoom);
+      this.drawEffects(ctx, world, left, top, right, bottom, zoom);
 
       // ---- vignette (screen space): one blit of the baked sheet, at the
       // identity transform so it is a 1:1 copy of the pixels the fill made
@@ -573,26 +573,51 @@
       ctx.restore();
     },
 
-    drawBoundary: function (ctx, world, zoom) {
+    drawBoundary: function (ctx, world, left, top, right, bottom, zoom) {
       var R = world.radius;
-      ctx.beginPath();
-      ctx.arc(0, 0, R + 45, 0, Math.PI * 2);
+      // the wash and the rim are two different shapes and both used to pay the
+      // whole arena regardless of the camera. A 2645 px disc costs a full canvas
+      // of translucent blend, and the 16,600 device px of circumference get
+      // recorded even when the arena edge is a chord the camera never shows.
+      var d = R + 45;
       ctx.fillStyle = 'rgba(255,40,85,0.07)';
-      ctx.fill();
+      if (left > -d && right < d && top > -d && bottom < d) {
+        // the window sits wholly inside the arena: one rect over the window covers
+        // exactly the pixels the disc covered, and no curve reaches the raster
+        ctx.fillRect(left, top, right - left, bottom - top);
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 0, d, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
-      ctx.beginPath();
-      ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.lineWidth = 26;
-      ctx.strokeStyle = 'rgba(255,42,92,0.16)';
-      ctx.stroke();
-      ctx.lineWidth = 9;
-      ctx.strokeStyle = '#ff2b5e';
-      ctx.stroke();
+      // the rim only pays when its band can reach the window: the widest stroke
+      // here is 26, so anything 13 px clear of the band on either side is invisible
+      var nx = left > 0 ? left : (right < 0 ? -right : 0);
+      var ny = top > 0 ? top : (bottom < 0 ? -bottom : 0);
+      var near = Math.sqrt(nx * nx + ny * ny);
+      var fx = Math.max(Math.abs(left), Math.abs(right));
+      var fy = Math.max(Math.abs(top), Math.abs(bottom));
+      if (near <= R + 13 && Math.sqrt(fx * fx + fy * fy) >= R - 13) {
+        ctx.beginPath();
+        ctx.arc(0, 0, R, 0, Math.PI * 2);
+        ctx.lineWidth = 26;
+        ctx.strokeStyle = 'rgba(255,42,92,0.16)';
+        ctx.stroke();
+        ctx.lineWidth = 9;
+        ctx.strokeStyle = '#ff2b5e';
+        ctx.stroke();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(255,200,215,0.75)';
+        ctx.setLineDash([26, 16]);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      // the culled path would otherwise leave whatever the grid last painted, and
+      // later passes read the context: the pass exits with the same state it used
+      // to, so a camera that hides the arena edge cannot change what comes after it
       ctx.lineWidth = 2.5;
       ctx.strokeStyle = 'rgba(255,200,215,0.75)';
-      ctx.setLineDash([26, 16]);
-      ctx.stroke();
-      ctx.setLineDash([]);
     },
 
     drawFood: function (ctx, world, left, top, right, bottom, zoom) {
@@ -637,10 +662,20 @@
     // dash patterns reused between frames: rounding the band to 0.1px means one
     // cached array covers every snake whose tube width lands in the same tenth
     _dashCache: Object.create(null),
+    _dashCount: 0,
     dashFor: function (band) {
       var k = band.toFixed(1);
       var a = this._dashCache[k];
-      if (!a) a = this._dashCache[k] = [band, band];
+      if (!a) {
+        a = this._dashCache[k] = [band, band];
+        // the band tracks a live radius, so the key space wanders forever: ~2 new
+        // tenths a minute. Recycle the table rather than let it grow; a re-insert
+        // hands back an equal array, so no pixel can tell the difference
+        if (++this._dashCount > 96) {
+          this._dashCache = Object.create(null);
+          this._dashCount = 1;
+        }
+      }
       return a;
     },
 
@@ -784,12 +819,18 @@
       }
     },
 
-    drawEffects: function (ctx, world, zoom) {
+    drawEffects: function (ctx, world, left, top, right, bottom, zoom) {
       for (var i = 0; i < world.effects.length; i++) {
         var e = world.effects[i];
         if (e.type !== 'shock') continue;
         var t = e.t / 0.7;
         var r = e.r + (e.max - e.r) * t;
+        // the ring reaches r plus half its stroke from its centre, so only a ring
+        // that far clear of the window on every side is invisible: in a ruthless
+        // match ~2 snakes die a second anywhere in the arena, and the offscreen
+        // ones used to pay an additive arc each
+        var wide = r + Math.max(1, (1 - t) * 9) + 1;
+        if (e.x + wide < left || e.x - wide > right || e.y + wide < top || e.y - wide > bottom) continue;
         ctx.beginPath();
         ctx.arc(e.x, e.y, r, 0, Math.PI * 2);
         ctx.lineWidth = Math.max(1, (1 - t) * 9);

@@ -265,6 +265,84 @@ What bought that, in order of payoff:
   pixels, and a tight `glowMul=1.4` only retires 12% — shrinking a halo is not where the
   cost is.
 
+- **The boundary pass, which the camera never got to skip.** `drawBoundary` painted a
+  2,645 world px disc of `rgba(255,40,85,0.07)` and then three strokes of the whole
+  arena circle — 26, 9 and a dashed 2.5 — regardless of where the camera was, so at a
+  mid-play camera it paid a full canvas of translucent blend plus ~16.6k device px of
+  circumference for an edge that is a chord off the bottom of the screen. Neither the
+  wash nor the rim has a `LOOK` knob, so this cost is fidelity-independent and survived
+  every graphics level. Both halves are now camera-gated: when the padded window sits
+  wholly inside the arena, the wash is one `fillRect` over the window — an axis-aligned
+  rect covers the same device pixels the disc covered there, coverage-exact by
+  construction — and the rim is skipped unless its 26 px band can reach the window
+  (`near ≤ R + 13` and `far ≥ R − 13`, from the rect-to-origin distance). The pass
+  always exits with the same context it used to, so a camera that hides the edge cannot
+  change what a later pass inherits. Mid-play the pass goes **0.288 → 0.122 ms** (4.5% →
+  1.9% of the 6.4 ms frame); wide-open the edge is on screen and the arc path is taken,
+  so it reads **0.76 → 0.81 ms**, noise. `pixel-diff` at both cameras and a forced dpr 2
+  says max channel delta 0, nothing different at all, with every probed pass leaving the
+  same context. The same window is threaded to `drawEffects`, which drops a shock ring
+  once its 9 px stroke clears the padded window — kills run at ~1.9/s in a ruthless
+  match and most of them happen off camera, each one previously paying an additive arc.
+  On this machine that pass sits at the instrument floor (0.001 ms), so the win is
+  geometric rather than measured here: it is the tessellation a software raster would
+  otherwise pay. The dash table behind the stripes also stopped growing without bound —
+  `band` tracks a live radius, so the key space wandered at ~0.4 new tenths a second —
+  recycling after 96 entries, which hands back an equal array and cannot move a pixel.
+- **The boost hum's param timeline.** `sfx.boost()` is called every frame, and the old
+  body appended a `setTargetAtTime` to one long-lived `AudioParam` every time: on the
+  real page with the graph running and the boost held, that is **2,470 events in 60 s —
+  41.17 a second, one per drawn frame**, and Safari ≤ 14 prunes nothing from a param
+  timeline, so the audio thread re-scans the whole history from event 0 on every render
+  quantum and the insert scan walks it too, all session: 148k events after an hour of
+  play, streamed 345 times a second. The hum is one continuous oscillator whose gain
+  only moves when the boost moves, so the append is now guarded on the state actually
+  changing, and the same run reads **10 events in 60 s** — one per boost state change,
+  which is how often the player dies and respawns. The sound is unchanged exactly, not
+  approximately: a `setTargetAtTime` leaves `v(t) = target + (v₀ − target)·e^(−(t−t₀)/0.08)`,
+  and re-issuing it every frame composes to `e^(−Δt/0.08)` over the whole hold, the same
+  curve one event from the frame the state moved would leave. `boostGain.gain.value` is
+  written nowhere else, so the guard cannot desync.
+- **Mute only silenced the wire.** `setMuted` wrote `master.gain.value = 0` and left
+  the graph alone, so the boost hum stayed a live source node for the whole session —
+  the audio thread rendered a sawtooth at gain 0 every quantum, whether or not anyone
+  was listening — and every blip still allocated an oscillator/gain pair and re-resolved
+  its param timeline. Measured on the real page over a 90 s run with the button clicked
+  mid-run: **1 oscillator started and never stopped, 1 live source at peak during the
+  26.6 s of "Sound: off", 4.40 osc/s plus 4.40 gain/s of node churn in it against 3.38
+  osc/s with sound on, and 59.29 setTargetAtTime a second into the dead param**. The pair
+  is now torn down on mute — `stop()` then `disconnect()` — and rebuilt on unmute, which
+  re-issues the one `setTargetAtTime` the boost was holding, so unmuting mid-boost carries
+  the hum on rather than starting it from silence; `blip` returns early while muted since
+  master is at 0 anyway. The same run reads **0 live sources, 0 nodes a second and 0
+  param events while muted**, 1 source while audible, and exactly **1 event** in the 300
+  ms after unmuting with the boost held — the re-arm, and nothing else.
+- **Music "off" never turned the music off.** `setEnabled` flipped a flag; the element
+  carried on with everything. The ramp interval was opened once and never cleared, so it
+  wrote `el.volume` every 60 ms forever — long after any fade had landed — and the media
+  stack kept decoding the 3:14 track ahead. Over the 13.5 s of a run with music off:
+  **the element's own clock advanced 13.44 s of song, a full playthrough of decode for a
+  track nobody hears, and the ramp spent 223 volume writes in it**, against 16.67 writes/s
+  for the whole 90 s session with the ramp settled. The ramp now stops once a fade lands
+  (`stopRamp`) and is put back only when a goal moves (`wake`, on the toggle, on ducking
+  and on `start`), the volume is written only when the value actually changed, and a fade
+  to zero pauses the element — so the same window reads **1.01 s of song, which is the
+  fade-out itself, 15 writes, 0.93 of samples paused, and the timer held across 12% of
+  samples instead of 100%**, with 13 intervals opened and 13 cleared against the shipped
+  1 opened and never cleared. The audible fade is untouched: off lands on silence at
+  **1005 ms against the shipped 1006 ms**, the fade-in writes at the same rate (23 writes
+  per 1.5 s both ways, landing 2209 ms after the click against 2105 ms, one 60 ms tick
+  apart), and what the fix removes is the writes after the ramp ended — 15 where the
+  shipped code wrote 23 over the same window. Re-enabling resumes the paused element from
+  where it paused rather than from bar 1, and the autoplay-policy resume path is shared
+  by the boot and the toggle, so a deliberate off is not undone by the next tap. The
+  same hold from the menu is measured end to end: music off 2.5 s into a run used to
+  leave the element playing at 2.45 s of decoded song and ready 4, and now leaves it
+  **paused at 0 s**, and switching it back on mid-play fades in on the identical curve
+  in both trees — 0.504 at 1.5 s into the fade — with 9.46 s of song played at run end
+  against the shipped 11.95 s, the difference being exactly the 2.45 s HEAD had decoded
+  while the toggle said off.
+
 ### Shapes that were measured and did not pay
 
 Paint is either a per-op cost or a raster cost, and which one a layer pays is not

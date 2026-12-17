@@ -31,8 +31,12 @@
     this.ctx = null;
     this.master = null;
     this.boostGain = null;
+    this.boostOsc = null;
     this.muted = false;
     this.lastEat = 0;
+    // what the boost param's timeline currently ends at: the hum is a single
+    // continuous oscillator, so its gain only moves when the boost moves
+    this.boostState = false;
   }
   Sfx.prototype.start = function () {
     if (this.ctx) return;
@@ -42,8 +46,13 @@
     this.master = this.ctx.createGain();
     this.master.gain.value = this.muted ? 0 : 0.5;
     this.master.connect(this.ctx.destination);
-
-    // continuous boost hum
+    if (!this.muted) this.armBoost();
+  };
+  // the hum is one oscillator running for the whole session, so it is only built
+  // while there is something to hear: muted, the graph has no source node left for
+  // the audio thread to render every quantum
+  Sfx.prototype.armBoost = function () {
+    if (this.muted || !this.ctx || this.boostOsc) return;
     var osc = this.ctx.createOscillator();
     osc.type = 'sawtooth';
     osc.frequency.value = 62;
@@ -52,13 +61,27 @@
     osc.connect(this.boostGain);
     this.boostGain.connect(this.master);
     osc.start();
+    this.boostOsc = osc;
+    // a fresh timeline: re-arm whatever the boost is doing now, so unmuting mid-boost
+    // carries on rather than starting the hum from silence
+    if (this.boostState) this.boostGain.gain.setTargetAtTime(0.05, this.ctx.currentTime, 0.08);
+  };
+  Sfx.prototype.quietBoost = function () {
+    if (!this.boostOsc) return;
+    this.boostOsc.stop(this.ctx.currentTime);
+    this.boostOsc.disconnect();
+    this.boostGain.disconnect();
+    this.boostOsc = null;
+    this.boostGain = null;
   };
   Sfx.prototype.setMuted = function (m) {
     this.muted = m;
-    if (this.master) this.master.gain.value = m ? 0 : 0.5;
+    if (!this.master) return;
+    this.master.gain.value = m ? 0 : 0.5;
+    if (m) this.quietBoost(); else this.armBoost();
   };
   Sfx.prototype.blip = function (freq, dur, gain, type) {
-    if (!this.ctx) return;
+    if (!this.ctx || this.muted) return;   // master gain 0: the nodes would be silent
     var t = this.ctx.currentTime;
     var o = this.ctx.createOscillator(), g = this.ctx.createGain();
     o.type = type || 'triangle';
@@ -80,6 +103,14 @@
   Sfx.prototype.death = function () { this.blip(180, 0.55, 0.35, 'sawtooth'); };
   Sfx.prototype.spawn = function () { this.blip(520, 0.16, 0.12, 'sine'); };
   Sfx.prototype.boost = function (on) {
+    // called every frame, so this used to append 60 timeline events a second to one
+    // long-lived AudioParam: Safari <= 14 prunes nothing, so both the audio thread and
+    // the insert scan the whole history from event 0, all session. The value only ever
+    // moves with the boost, so append on change and leave the timeline flat in between
+    if (on === this.boostState) return;
+    this.boostState = on;
+    // the pair is torn down while muted, but the state is still tracked so
+    // unmuting mid-boost re-arms at the right target instead of at silence
     if (!this.boostGain) return;
     this.boostGain.gain.setTargetAtTime(on ? 0.05 : 0, this.ctx.currentTime, 0.08);
   };
