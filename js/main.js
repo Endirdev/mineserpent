@@ -299,7 +299,7 @@
   // A level says what it turns off against the shipped LOOK table; a switch writes
   // every knob back from that copy and then applies its own overrides, so a level
   // always lands on a known look, even if the dev lab had dialled knobs. The three
-  // levels ride the costs the shape lab measured (README): the halo is a third of
+  // levels ride the costs the shape lab measured (TESTS.md): the halo is a third of
   // the snake slice, the mark veil 8% of a wide-open frame, and the bots' glass
   // stripes another 30% of the slice. High is the shipped look itself, and the
   // names say what each level drops: High keeps the halo, the glass stripes and
