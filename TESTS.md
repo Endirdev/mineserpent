@@ -279,6 +279,54 @@ What bought that, in order of payoff:
   against the shipped 11.95 s, the difference being exactly the 2.45 s HEAD had decoded
   while the toggle said off.
 
+### The 1–2 s hitch on weaker systems
+
+Semi-regular ~100 ms hitches at 1–2 s intervals, only on weaker machines.
+Instrumenting the sim by phase (steering, `moveBody`, grid rebuilds,
+collisions, HUD pieces, GC via `--trace-gc`) found **no periodic spike in the
+JavaScript at all** on this machine: steering decisions spread evenly (~9 per
+step, bell-shaped, no phase-locking after the first step), step max 5.2 ms in
+a 90 s match, HUD pieces 0.3 ms with a forced flush, minor GC 0.1–0.45 ms.
+The hitch is the steady cost tipping a slow frame over the budget — and when
+a frame overruns, the loop runs up to four steps in the next one, so a slow
+draw becomes a four-step burst. What was worth cutting was therefore the
+steady steering cost (44% of a match step, 25% of a stressed one) and the
+three burst amplifiers that grow the work:
+
+- **Threat collection** visited 155 seg points per decision (483 stressed)
+  to keep 34, then sorted the lot. `threats` now stays sorted and capped
+  while it fills: a point farther than the worst kept one is dropped on the
+  spot, the full case reuses the evicted object, and no decision allocates
+  or sorts. Verified against the old code on 20 000 random point sets
+  (identical kept set, identical order whenever the old code sorted, ties
+  included). Collection 0.031 → 0.018 ms/decision (match), 0.096 → 0.055
+  (stress).
+- **The heading loop** was the rest of steering (0.040 ms/decision): 17
+  headings × up to 34 threats. An upper bound on everything but danger
+  (each bite pays at most `w·fl`, hunt/flee at most their weights, the
+  center pull at most `110·centerPull`) lets a heading be abandoned
+  mid-scan once its accumulated danger alone caps it at or below the
+  current best — danger only grows, so the prune cannot change the
+  winner. Heading loop 0.040 → 0.031 ms/decision (match), 0.045 → 0.034
+  (stress). Prey and hunter scans merged into one pass, and bite dot
+  thresholds are folded in once instead of per heading.
+- **Burst amplifiers.** Every snake was born with `think = 0`, so a fresh
+  board made all ~44 bots decide on step 1 (the one 44-steer spike in
+  5 400 steps); first decisions are now staggered by id over ~85 ms, no
+  PRNG spent. A fat death dropped up to 450 pellets at once and the field
+  stayed swollen for minutes — every step rebuilds the food grid over
+  all of it; payout pellets are capped at 120 per death, paying the same
+  ~75% as fatter pellets. Dead corpses accumulated until the list hit
+  140 (45 → 139 in 80 s of Ruthless, every snake loop paying them); the
+  filter now runs at `bots + 24` and keeps the dead player object.
+
+`node test/bench.mjs --reps=5`, same machine, before → after: match
+**1.118 → 0.963 ms/step** (−14%), stress **3.086 → 2.805 ms/step** (−9%).
+`tools/bench-page.mjs` agrees in the live page: step −13.6% game,
+−19.1% stressed, draw unregressed. What is left is `moveBody` (26% of a
+match step, 53% stressed — sqrt-bound by the exact-spacing constraint,
+already the documented ceiling) and the seg-grid bucket walk itself.
+
 ### Shapes that were measured and did not pay
 
 Paint is either a per-op cost or a raster cost, and which one a layer pays is not

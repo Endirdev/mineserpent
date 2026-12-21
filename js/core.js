@@ -183,7 +183,10 @@
     this.dead = false;
     this.grace = CFG.snake.graceTime;
     this.boostWish = false;
-    this.think = 0;
+    // stagger the first steering decision: every snake was born with think 0, so
+    // a fresh board (and every respawn wave) made all ~44 bots decide on the same
+    // step. Spread by id — no PRNG spent, so seeded benches keep their stream
+    this.think = (this.id % 6) * 0.0167;
     this.personality = rand(0, 1);   // 0 = skittish, 1 = aggressive
 
     // body points, head first. px/py hold the position at the start of the
@@ -295,24 +298,39 @@
     var probeLen = cfg.probeLen * d.lookMul;
     var sx = s.x(), sy = s.y();
 
-    // 1. nearby enemy body segments (threats), as vectors relative to the head
+    // 1. nearby enemy body segments (threats), as vectors relative to the head.
+    // The scan visits hundreds of body points per decision (the body is dense,
+    // and most of them are too far to steer by), so threats stays sorted by d2
+    // and capped at the closest maxThreats as it fills: a point farther than
+    // the worst kept one is dropped here, instead of being pooled, sorted over
+    // and truncated after the scan. The set and order are exactly what the
+    // sort-and-truncate left behind (equal distances keep scan order), and the
+    // full case reuses the evicted worst object, so no decision allocates.
     var threats = _threatPool;
     threats.length = 0;
+    var maxT = cfg.maxThreats;
     w.segGrid.each(sx, sy, scanR + 60, function (it) {
       if (it.owner === s) return;
       var tvx = it.x - sx, tvy = it.y - sy;
       var td2 = tvx * tvx + tvy * tvy;
       var lim = scanR + it.r;
       if (td2 > lim * lim) return;
-      var t = threats[threats.length] || { vx: 0, vy: 0, need: 0, d2: 0, r: 0 };
-      t.vx = tvx; t.vy = tvy; t.d2 = td2; t.r = it.r; t.need = 0;
-      threats.push(t);
+      if (threats.length === maxT) {
+        if (td2 >= threats[maxT - 1].d2) return;
+        var spare = threats[maxT - 1];   // the worst kept point: it is evicted below
+        spare.vx = tvx; spare.vy = tvy; spare.d2 = td2; spare.r = it.r; spare.need = 0;
+        var p = maxT - 1;
+        while (p > 0 && threats[p - 1].d2 > td2) { threats[p] = threats[p - 1]; p--; }
+        threats[p] = spare;
+      } else {
+        var t = threats[threats.length] || { vx: 0, vy: 0, need: 0, d2: 0, r: 0 };
+        t.vx = tvx; t.vy = tvy; t.d2 = td2; t.r = it.r; t.need = 0;
+        threats.push(t);
+        var p2 = threats.length - 1;
+        while (p2 > 0 && threats[p2 - 1].d2 > td2) { threats[p2] = threats[p2 - 1]; p2--; }
+        if (p2 !== threats.length - 1) threats[p2] = t;
+      }
     });
-    // keep only the closest ones — the body is dense, the near part is what kills you
-    if (threats.length > cfg.maxThreats) {
-      threats.sort(function (a, b) { return a.d2 - b.d2; });
-      threats.length = cfg.maxThreats;
-    }
     var safeRad = s.r + 26;
     for (var t0 = 0; t0 < threats.length; t0++) threats[t0].need = safeRad + threats[t0].r;
 
@@ -327,32 +345,26 @@
       var d2f = fx0 * fx0 + fy0 * fy0;
       if (d2f < scanR2) {
         var fl = Math.sqrt(d2f) || 1;
-        var b = bites[bites.length] || { x: 0, y: 0, fl: 0, w: 0 };
+        var b = bites[bites.length] || { x: 0, y: 0, fl: 0, w: 0, minDot: 0 };
         b.x = fx0; b.y = fy0; b.fl = fl; b.w = fd.v * 26 * (1 - fl / cfg.foodScanR) / fl;
+        b.minDot = 0.2 * fl;   // the heading loop's dot threshold, folded in once
         bites.push(b);
       }
     });
 
-    // 3. prey: a smaller snake worth hunting
-    var prey = null, preyD2 = Infinity;
-    for (var p = 0; p < w.snakes.length; p++) {
-      var o = w.snakes[p];
+    // 3. prey (a smaller snake worth hunting) and a hunter (worth fleeing) in
+    // one pass over the snakes — the two scans only ever disagreed on mass,
+    // so the second pass bought nothing but a second head read per snake
+    var prey = null, preyD2 = Infinity, hunter = null, hunterD2 = Infinity;
+    for (var q = 0; q < w.snakes.length; q++) {
+      var o = w.snakes[q];
       if (o === s || o.dead || o.grace > 0) continue;
+      var qdx = o.x() - sx, qdy = o.y() - sy;
+      var qd2 = qdx * qdx + qdy * qdy;
       if (o.mass < s.mass * 0.8) {
-        var pdx = o.x() - sx, pdy = o.y() - sy;
-        var pd2 = pdx * pdx + pdy * pdy;
-        if (pd2 < 810000 && pd2 < preyD2) { preyD2 = pd2; prey = o; }
-      }
-    }
-    // ...and a hunter worth fleeing
-    var hunter = null, hunterD2 = Infinity;
-    for (var h = 0; h < w.snakes.length; h++) {
-      var q = w.snakes[h];
-      if (q === s || q.dead || q.grace > 0) continue;
-      if (q.mass > s.mass * 1.25) {
-        var hdx = q.x() - sx, hdy = q.y() - sy;
-        var hd2 = hdx * hdx + hdy * hdy;
-        if (hd2 < 490000 && hd2 < hunterD2) { hunterD2 = hd2; hunter = q; }
+        if (qd2 < 810000 && qd2 < preyD2) { preyD2 = qd2; prey = o; }
+      } else if (o.mass > s.mass * 1.25) {
+        if (qd2 < 490000 && qd2 < hunterD2) { hunterD2 = qd2; hunter = o; }
       }
     }
     var preyD = Math.sqrt(preyD2), hunterD = Math.sqrt(hunterD2);
@@ -382,6 +394,18 @@
     }
 
     var N = cfg.headings, span = 2.5;                 // candidate headings, radians
+    var nThreats = threats.length, nBites = bites.length;
+    // upper bound on everything a heading can gain but danger: each bite pays at
+    // most w * fl (its dot never exceeds its length), hunt/flee pay at most
+    // their weights, and the center pull at most 110 * centerPull. Danger only
+    // grows as threats accumulate, so a heading whose danger alone caps it at
+    // or below the current best can be abandoned mid-scan — in a dense body
+    // most headings die on their first threat instead of walking all 34
+    var ub = 0;
+    for (var ubi = 0; ubi < nBites; ubi++) ub += bites[ubi].w * bites[ubi].fl;
+    if (prey) ub += huntW;
+    if (hunter) ub += fleeW;
+    if (centerPull > 0) ub += 110 * centerPull;
     var best = s.angle, bestScore = -Infinity;
 
     for (var k = 0; k < N; k++) {
@@ -389,22 +413,26 @@
       var ca = Math.cos(a), sa = Math.sin(a);
 
       // danger: closest approach of a threat along this heading
-      var danger = 0;
-      for (var t = 0; t < threats.length; t++) {
+      var danger = 0, dead = false;
+      for (var t = 0; t < nThreats; t++) {
         var th = threats[t];
         var along = th.vx * ca + th.vy * sa;
         if (along <= 0 || along > probeLen) continue;
         var perp = Math.abs(th.vx * sa - th.vy * ca);
-        if (perp < th.need) danger += (probeLen - along) * (th.need - perp) * 0.06;
+        if (perp < th.need) {
+          danger += (probeLen - along) * (th.need - perp) * 0.06;
+          if (-danger * 12 + ub <= bestScore) { dead = true; break; }
+        }
       }
+      if (dead) continue;
 
       var score = -danger * 12;
 
       // food: reward headings that point at value
-      for (var b2 = 0; b2 < bites.length; b2++) {
+      for (var b2 = 0; b2 < nBites; b2++) {
         var bite = bites[b2];
         var dot = bite.x * ca + bite.y * sa;
-        if (dot > 0.2 * bite.fl) score += bite.w * dot;
+        if (dot > bite.minDot) score += bite.w * dot;
       }
 
       // hunt: aim at where the prey is going, not where it is
@@ -746,10 +774,15 @@
     s.dead = true;
 
     // the body becomes food: every other point (every 4th when the field is already
-    // crowded with pellets), keeping ~75% of the mass
+    // crowded with pellets), keeping ~75% of the mass. The pellet count is capped
+    // too: a fat death used to drop 450 pellets at once, and the field stayed
+    // swollen for minutes after — every step rebuilds the food grid over all of
+    // it, and every snake's eat scan walks it. Fewer, fatter pellets pay the
+    // same ~75% (payout is divided by the count), up to the 6.0 clamp
     var pts = s.pts;
     var dense = this.food.length > CFG.food.target * 1.5;
     var stride = dense ? 4 : 2;
+    if (stride < Math.ceil(pts.length / 120)) stride = Math.ceil(pts.length / 120);
     var payout = s.mass * 0.75 / Math.max(1, Math.floor(pts.length / stride));
     for (var i = 0; i < pts.length; i += stride) {
       this.spawnFood(pts[i].x, pts[i].y, clamp(payout, 1.0, 6.0), 5.2);
@@ -880,9 +913,14 @@
     if (alive < this.diffCfg.bots) {
       for (i = 0; i < 2 && alive + i < this.diffCfg.bots; i++) this.spawnSnake({});
     }
-    // drop corpses from the list
-    if (this.snakes.length > 140) {
-      this.snakes = this.snakes.filter(function (x) { return !x.dead; });
+    // drop corpses from the list. The old 140 threshold let the list grow to
+    // three times the population (45 -> 139 in 80 s of a ruthless match), and
+    // every loop over snakes — movement, both grids, collisions, the painter,
+    // the leaderboard — paid the dead entries. Keep a small margin so the
+    // filter does not run every step, and keep the player: the death card and
+    // the respawn paths still read the dead player object
+    if (this.snakes.length > this.diffCfg.bots + 24) {
+      this.snakes = this.snakes.filter(function (x) { return !x.dead || x.player; });
     }
   };
 
