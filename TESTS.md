@@ -18,14 +18,16 @@ deterministic rule checks: cut-offs, head-to-head, ring deaths, growth, boost co
 boost payout — plus the minefield: density, adjacent counts, dig/flag/chord behaviour,
 full-clear and spawn safety. It also asserts `world.step` stays well inside a 16.6 ms frame.
 
-The phone layout has its own run: `node tools/mobile-check.mjs [dir]` loads the page
-at five viewports — tall, small and tiny phone, tablet portrait, and a wide phone,
-which is desktop-wide but phone-short, so they stress both halves of the `max-width
-720px, max-height 500px` trigger — and reports what overflows, what is clipping, how
-many leaderboard rows the HUD board carries there, whether the panel hides while
-dead, and default graphics fidelity (`low` @ DPR 1.25 on phones, `high` on desktop).
-It shoots one screenshot per viewport into <dir> (default
-`/tmp/opencode/mobile-shots`) and exits non-zero on any failure.
+The phone & tablet layout has its own run: `node tools/mobile-check.mjs [dir]` loads
+the page at seven viewports — tall, small, tiny and wide phone, tablet portrait and
+landscape (as touch devices), and a desktop control — stressing all branches of the
+`(max-width: 720px), (max-height: 500px), (pointer: coarse)` trigger. It verifies
+layout overflow/clipping, that the leaderboard panel is hidden and `#top-hint`
+shows a single-line `#1 <name> <score>` readout on phones and tablets (10+ row
+leaderboard and `Best:` on desktop), touch-button visibility, and default graphics
+fidelity (`low` @ DPR 1.25 on phones/tablets, `high` on desktop). It shoots one
+screenshot per viewport into <dir> (default `/tmp/opencode/mobile-shots`) and exits
+non-zero on any failure.
 
 ## Performance
 

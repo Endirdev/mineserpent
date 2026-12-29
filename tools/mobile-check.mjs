@@ -1,6 +1,7 @@
-/* Mobile smoke pass: loads the page at phone-sized viewports in headless Chrome
- * and reports what overflows, what's clipping, and takes screenshots for a
- * human to inspect. No dependencies beyond puppeteer-core.
+/* Mobile & tablet smoke pass: loads the page at phone, tablet, and desktop
+ * viewports in headless Chrome and reports what overflows, what's clipping,
+ * whether the compact touch UI / repurposed #top-hint / fidelity defaults match,
+ * and takes screenshots for inspection. No dependencies beyond puppeteer-core.
  *
  *   node tools/mobile-check.mjs [dir]
  *
@@ -17,15 +18,17 @@ const chrome = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 const out = process.argv[2] || '/tmp/opencode/mobile-shots';
 mkdirSync(out, { recursive: true });
 
-// [width, height, label] — aspect/orientation combos chosen to stress both
-// halves of the mobile trigger (max-width 720px, max-height 500px): the
-// wide-phone is desktop-width but phone-short, the tablet stays desktop
+// [width, height, label, isMobileTouch] — exercises all branches of the
+// (max-width: 720px), (max-height: 500px), (pointer: coarse) trigger plus a
+// desktop control viewport.
 const VIEWPORTS = [
-  [390, 844, 'tall-phone'],
-  [360, 640, 'small-phone'],
-  [320, 568, 'tiny-phone'],
-  [768, 1024, 'tablet-portrait'],
-  [844, 390, 'wide-phone'],
+  [390, 844, 'tall-phone', true],
+  [360, 640, 'small-phone', true],
+  [320, 568, 'tiny-phone', true],
+  [844, 390, 'wide-phone', true],
+  [768, 1024, 'tablet-portrait', true],
+  [1024, 768, 'tablet-landscape', true],
+  [1280, 720, 'desktop', false],
 ];
 
 let allProblems = 0;
@@ -35,8 +38,7 @@ const browser = await puppeteer.launch({
   args: ['--no-sandbox', '--disable-gpu'],
 });
 
-for (const [w, h, label] of VIEWPORTS) {
-  const mobileView = w <= 720 || h <= 500;
+for (const [w, h, label, mobileView] of VIEWPORTS) {
   const tab = await browser.newPage();
   await tab.setViewport({ width: w, height: h, deviceScaleFactor: mobileView ? 2 : 1, isMobile: mobileView, hasTouch: mobileView });
   await tab.goto(page, { waitUntil: 'load' });
@@ -61,7 +63,6 @@ for (const [w, h, label] of VIEWPORTS) {
   const problems = [];
   if (menu.scrollW > menu.innerW + 1) problems.push(`document scrollWidth ${menu.scrollW} > viewport ${menu.innerW}`);
   if (menu.cardRight > menu.innerW + 1) problems.push(`menu card right edge ${menu.cardRight.toFixed(0)} > viewport ${menu.innerW}`);
-  // a scrollable menu is fine: the card may extend below the fold, but the menu must be able to scroll
   if (!menu.canScroll && menu.cardH > menu.innerH) problems.push(`menu is too tall (${menu.cardH.toFixed(0)} > ${menu.innerH}) but not scrollable`);
   if (menu.skinsRight > menu.innerW + 1) problems.push(`skin picker row overflows right edge (${menu.skinsRight.toFixed(0)})`);
 
@@ -77,6 +78,17 @@ for (const [w, h, label] of VIEWPORTS) {
     out.rows = document.querySelectorAll('#board .row').length;
     out.fidelity = document.getElementById('fidelity').value;
     out.dpr = window.MineserpentRender.dpr;
+    const bp = document.getElementById('board-panel');
+    const btn = document.getElementById('boostbtn');
+    const th = document.getElementById('top-hint').getBoundingClientRect();
+    const st = document.getElementById('stats').getBoundingClientRect();
+    out.boardHidden = getComputedStyle(bp).display === 'none' || bp.classList.contains('hidden');
+    out.boostBtnVisible = getComputedStyle(btn).display !== 'none';
+    out.topHintH = th.height;
+    out.topHintRight = th.right;
+    out.statsRight = st.right;
+    out.topLbl = document.getElementById('top-lbl').textContent;
+    out.topLen = document.getElementById('top-len').textContent;
     out.els = {};
     for (const id of kids) {
       const el = document.getElementById(id);
@@ -97,8 +109,7 @@ for (const [w, h, label] of VIEWPORTS) {
 
   await tab.screenshot({ path: join(out, `${label}-game.png`) });
 
-  // kill the player: on mobile viewports the board panel must hide while
-  // dead, on desktop it must stay (the death card covers the screen there)
+  // kill the player: leaderboard stays hidden on mobile/tablets and visible on desktop
   await tab.evaluate(`window.MineserpentGame.kill();`);
   await new Promise(r => setTimeout(r, 700));   // updateHud runs every 12 frames
   const deadPanel = await tab.evaluate(`(() => {
@@ -110,13 +121,20 @@ for (const [w, h, label] of VIEWPORTS) {
 
   const boardProblems = [];
   if (mobileView) {
-    if (play.rows !== 2) boardProblems.push(`mobile board has ${play.rows} rows, expected 2`);
-    if (!deadPanel.gone) boardProblems.push('board panel still visible while dead on mobile');
+    if (!play.boardHidden) boardProblems.push('leaderboard panel should be hidden on mobile/tablet while alive');
+    if (!deadPanel.gone) boardProblems.push('leaderboard panel should be hidden on mobile/tablet while dead');
+    if (!play.boostBtnVisible) boardProblems.push('#boostbtn should be visible on mobile/tablet');
+    if (play.topHintH > 20) boardProblems.push(`#top-hint wrapped or grew too tall (${play.topHintH.toFixed(1)}px > 20px)`);
+    if (play.topHintRight > play.statsRight + 1) boardProblems.push(`#top-hint overflows #stats (${play.topHintRight.toFixed(0)} > ${play.statsRight.toFixed(0)})`);
+    if (!play.topLbl.startsWith('#1 ')) boardProblems.push(`mobile #top-lbl is '${play.topLbl}', expected '#1 ...'`);
+    if (!play.topLen) boardProblems.push('mobile #top-len is empty');
     if (play.fidelity !== 'low') boardProblems.push(`mobile default fidelity is '${play.fidelity}', expected 'low'`);
     if (play.dpr !== 1.25) boardProblems.push(`mobile Low dpr is ${play.dpr}, expected 1.25`);
   } else {
-    if (play.rows < 10) boardProblems.push(`desktop board has ${play.rows} rows, expected 10+`);
+    if (play.boardHidden || play.rows < 10) boardProblems.push(`desktop board hidden=${play.boardHidden}, rows=${play.rows}, expected visible with 10+ rows`);
     if (deadPanel.flagged) boardProblems.push('board panel hidden while dead on desktop, expected it to stay');
+    if (play.boostBtnVisible) boardProblems.push('#boostbtn should be hidden on desktop');
+    if (play.topLbl !== 'Best:') boardProblems.push(`desktop #top-lbl is '${play.topLbl}', expected 'Best:'`);
     if (play.fidelity !== 'high') boardProblems.push(`desktop default fidelity is '${play.fidelity}', expected 'high'`);
   }
 
@@ -125,7 +143,7 @@ for (const [w, h, label] of VIEWPORTS) {
   if (problems.length) problems.forEach(p => console.log(`  !! ${p}`)); else console.log('  menu layout OK');
   if (playProblems.length) playProblems.forEach(p => console.log(`  !! ${p}`)); else console.log('  game HUD OK');
   if (boardProblems.length) boardProblems.forEach(p => console.log(`  !! ${p}`));
-  else console.log(`  board & fidelity OK (${mobileView ? 'mobile: 2 rows, hidden while dead, low @ dpr ' + play.dpr : 'desktop: ' + play.rows + ' rows, stays while dead, high @ dpr ' + play.dpr})`);
+  else console.log(`  UI & fidelity OK (${mobileView ? `mobile: no board, #top-hint "${play.topLbl} ${play.topLen}" (${play.topHintH.toFixed(1)}px), low @ dpr ${play.dpr}` : `desktop: ${play.rows} rows, #top-lbl "${play.topLbl}", high @ dpr ${play.dpr}`})`);
   console.log(`  shots: ${join(out, `${label}-menu.png`)}  ${join(out, `${label}-game.png`)}  ${join(out, `${label}-game-dead.png`)}`);
   allProblems += problems.length + playProblems.length + boardProblems.length;
 }

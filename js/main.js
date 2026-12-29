@@ -19,7 +19,7 @@
     gfx: el('gfx'), fidelity: el('fidelity'),
     length: el('stat-length'), kills: el('stat-kills'), rank: el('stat-rank'),
     boost: el('boost-meter'), boostWrap: el('boostwrap'), topfill: el('top-fill'),
-    toplen: el('top-len'),
+    topHint: el('top-hint'), topLbl: el('top-lbl'), toplen: el('top-len'),
     deadTitle: el('dead-title'), deadBy: el('dead-by'),
     deadLength: el('dead-length'), deadKills: el('dead-kills'),
     deadRank: el('dead-rank'), deadTime: el('dead-time'),
@@ -179,15 +179,22 @@
   // Cached canvas offset and mobile flag updated on resize so touchmove/mousemove
   // and frame() never trigger synchronous layout via getBoundingClientRect().
   var canvasLeft = 0, canvasTop = 0;
-  var mobileViewport = window.innerWidth <= 720 || window.innerHeight <= 500;
+  var mobileMQ = window.matchMedia
+    ? window.matchMedia('(max-width: 720px), (max-height: 500px), (pointer: coarse)')
+    : null;
+  function isMobileLayout() {
+    return mobileMQ ? mobileMQ.matches : (window.innerWidth <= 720 || window.innerHeight <= 500);
+  }
+  var mobileViewport = isMobileLayout();
   var _hoverPt = { x: 0, y: 0 };
   function syncViewportMetrics() {
     var r = canvas.getBoundingClientRect();
     canvasLeft = r.left;
     canvasTop = r.top;
-    mobileViewport = window.innerWidth <= 720 || window.innerHeight <= 500;
+    mobileViewport = isMobileLayout();
   }
   window.addEventListener('resize', syncViewportMetrics);
+  if (mobileMQ && mobileMQ.addEventListener) mobileMQ.addEventListener('change', syncViewportMetrics);
   syncViewportMetrics();
 
   // world point under a pointer event — a click names a square on the board
@@ -375,8 +382,7 @@
       var saved = localStorage.getItem('mineserpent.fidelity');
       if (saved && FIDELITY[saved]) return saved;
     } catch (e) { }
-    var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-    if (mobileViewport || coarse) return 'low';
+    if (mobileViewport) return 'low';
     return dom.fidelity.value;
   }
   setFidelity(defaultFidelity(), false);
@@ -461,7 +467,7 @@
   // ------------------------------------------------------------- hud
   var hudTick = 0;
   var hudLast = {
-    boardHidden: null, topFill: '', topLen: '',
+    topLbl: '', topYou: null, topFill: '', topLen: '',
     length: '', kills: '', rank: '', boost: '', canBoost: null,
     swept: '', mines: ''
   };
@@ -509,36 +515,40 @@
     }
     if (phase !== 0) return;
     var mobile = mobileViewport;
-    var hideBoard = !!(mobile && me && me.dead);
-    if (hideBoard !== hudLast.boardHidden) {
-      hudLast.boardHidden = hideBoard;
-      dom.boardPanel.classList.toggle('hidden', hideBoard);
-    }
-    var board = world.leaderboard(mobile ? 2 : 10);
-    var entries = _boardEntries;
-    var en = 0;
-    for (var i = 0; i < board.length; i++) {
-      var b = board[i];
-      var o = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
-      o.rk = i + 1; o.nm = b.name; o.len = b.mass; o.you = !!b.player;
-      en++;
-    }
+    var board = world.leaderboard(mobile ? 1 : 10);
     var myRank = (me && !me.dead) ? world.rank(me) : 0;
+    var topLblStr, topYou;
     if (mobile) {
-      if (myRank > 2) {
-        if (en > 1) en--;
-        var o2 = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
-        o2.rk = myRank; o2.nm = me.name; o2.len = Math.round(me.score); o2.you = true;
+      topLblStr = board.length ? ('#1 ' + board[0].name) : 'Best:';
+      topYou = !!(board.length && board[0].player);
+    } else {
+      var entries = _boardEntries;
+      var en = 0;
+      for (var i = 0; i < board.length; i++) {
+        var b = board[i];
+        var o = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
+        o.rk = i + 1; o.nm = b.name; o.len = b.mass; o.you = !!b.player;
         en++;
       }
-    } else if (myRank > 10) {
-      var o3 = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
-      o3.rk = myRank; o3.nm = me.name; o3.len = Math.round(me.score); o3.you = true;
-      en++;
+      if (myRank > 10) {
+        var o3 = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
+        o3.rk = myRank; o3.nm = me.name; o3.len = Math.round(me.score); o3.you = true;
+        en++;
+      }
+      entries.length = en;
+      syncBoardRows(entries);
+      topLblStr = 'Best:';
+      topYou = false;
     }
-    entries.length = en;
-    syncBoardRows(entries);
 
+    if (topLblStr !== hudLast.topLbl) {
+      hudLast.topLbl = topLblStr;
+      dom.topLbl.textContent = topLblStr;
+    }
+    if (topYou !== hudLast.topYou) {
+      hudLast.topYou = topYou;
+      dom.topHint.classList.toggle('you', topYou);
+    }
     var topMass = board.length ? board[0].mass : 1;
     var topRatio = Math.min(1, me && !me.dead ? me.mass / topMass : 0);
     var topFillStr = 'scaleX(' + topRatio.toFixed(3) + ')';

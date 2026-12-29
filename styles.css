@@ -159,10 +159,10 @@ input:focus, select:focus { outline: 2px solid rgba(123, 255, 176, 0.4); }
 #dead .grid b { font-size: 22px; }
 #dead p { color: var(--dim); }
 
-/* narrow (portrait phone) or short (landscape phone): both get the compact
-   treatment — the leaderboard drops to two rows there, hidden while dead
-   (see isMobile in js/main.js) */
-@media (max-width: 720px), (max-height: 500px) {
+/* narrow (portrait phone), short (landscape phone), or coarse pointer (phones &
+   tablets in either orientation): all get the compact touch UI — no leaderboard
+   panel, with #top-hint repurposed as a single-line #1 leader readout */
+@media (max-width: 720px), (max-height: 500px), (pointer: coarse) {
   /* the menu card is taller than a small viewport: scroll it, starting from
      the top instead of centering and clipping the Play button away */
   #menu, #dead {
@@ -197,12 +197,16 @@ input:focus, select:focus { outline: 2px solid rgba(123, 255, 176, 0.4); }
   }
   button.ghost { padding: 5px 8px; font-size: 10px; border-radius: 8px; }
 
-  /* tighten the top row so stats and leaderboard stay on one line */
+  /* compact stats with #top-hint repurposed as a single-line leader readout;
+     the leaderboard panel is removed entirely on phones and tablets */
   #stats { width: 158px; }
-  #board-panel { width: 138px; }
+  #board-panel { display: none; }
+  #top-hint { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  #top-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  #top-len { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  #top-hint.you { color: var(--acid); }
   .stat .v { font-size: 16px; }
   .stat { padding: 2px 0; }
-  #board-panel .head { margin-bottom: 4px; }
   #top-fill, #boost-meter { transition: none; }
   #feed { display: none; }
   #boostbtn { display: block; }
