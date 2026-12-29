@@ -19,8 +19,9 @@ git add -A && git commit -m "what changed" && git push
 ```
 
 The browser only ever fetches `index.html`, `styles.css`, the four `js/` files and
-`audio/neon-drift.ogg`. `tools/` and `test/` are for regenerating and checking, and are
-public alongside the rest.
+`audio/neon-drift-leadless.ogg` (falling back to `.mp3` / `neon-drift.{ogg,mp3}` if
+missing). `tools/` and `test/` are for regenerating and checking, and are public
+alongside the rest.
 
 ```
 mineserpent/
@@ -30,13 +31,17 @@ mineserpent/
   js/render.js      canvas painter (no logic)
   js/main.js        glue: input, camera, sound, UI
   js/music.js       background music: fade-in, ducking, on/off
-  audio/            neon-drift.ogg (3.9 MB) + .mp3 fallback
+  audio/            neon-drift-leadless.{ogg,mp3} (primary) + neon-drift.{ogg,mp3} (fallback)
   tools/make_track.py    synthesizes the soundtrack from scratch
   tools/test_master.py   unit checks for the master-chain blocks
   tools/analyze_track.py checks the rendered track (tempo, tuning, headroom, clipping)
-  tools/bench-page.mjs   headless-Chrome frame bench: world.step and Render.draw on the real page
-  tools/bench-draw.mjs   painter bench: one fixed scene, timed as a batch
+  tools/bench-common.mjs shared scene, camera presets, and Chrome launcher for render benches
+  tools/bench-page.mjs   headless-Chrome live bench: step, draw record, and rAF pacing (desktop + --mobile)
+  tools/bench-draw.mjs   painter bench: one fixed scene, timed as a batch + flushed p50/p95
+  tools/bench-pass.mjs   per-pass breakdown across normal, worst, and mobile camera presets
   tools/bench-pacing.mjs frame pacing bench: what the rAF loop renders per frame at any refresh rate
+  tools/pixel-diff.mjs   renders two painters on one pinned scene to verify pixel equivalence
+  tools/mobile-check.mjs phone/tablet layout, leaderboard, and default-fidelity check
   test/smoke.mjs    headless simulation + rule tests
   test/bench.mjs    seeded-PRNG simulation bench (match + stress scenarios)
 ```
@@ -92,14 +97,19 @@ to an exact spacing from the one in front, which is what makes the snake bend sm
 Mass decides how many points exist (`12 + 0.9 × mass`, capped at 900), how fat the tube
 is, how fast it goes, and how sharply it can turn — so a fat snake is slow to steer.
 
-**Rendering** draws each snake as three strokes of one path: a dark outline, the body
-colour, then the second colour through a dash pattern, which gives the ringed Slither.io
-skin. Bands use butt caps: round caps stretch every dash by half the tube width and
-fuse the rings into a solid line. Everything is culled to the camera.
+**Rendering** draws each snake as strokes of one collinearity-simplified path (`decimatePx`):
+a dark outline, the body colour, then the second colour through a dash pattern on
+your snake (and on bots at High/Medium; Low draws solid bot tubes to hold 60 FPS on
+phones). Bands use butt caps: round caps stretch every dash by half the tube width and
+fuse the rings into a solid line. Nameplates render in a single screen-space pass at
+fixed 13px so camera zoom never thrashes the glyph atlas, and everything is culled to
+the camera. High caps backing-store DPR at `2x`, Medium at `1.5x`, and Low at `1.25x`
+(mobile/coarse-pointer devices default to Low).
 
-**Collisions** use a spatial hash rebuilt every frame from every other body point, and a
-second hash for food. A head dies when it lands within `body radius + 0.55 × own radius`
-of a foreign point; hitting point zero of a snake (its head) kills both.
+**Collisions** use a spatial hash (`segGrid`) rebuilt every frame from every other body
+point, and an incremental spatial hash (`foodGrid`) updated on spawn, eat, and magnet
+pull. A head dies when it lands within `body radius + 0.55 × own radius` of a foreign
+point; hitting point zero of a snake (its head) kills both.
 
 **Bots** do not follow a script. Each steering decision scores 17 candidate headings:
 penalty for any enemy body segment projected along that heading, reward for pellets in
@@ -142,9 +152,9 @@ clips in a DAC and the lossy encoders add a few dB of transient overshoot on top
 Regenerate it (numpy + scipy, and ffmpeg for the encodes):
 
 ```
-python3 tools/test_master.py           # ~1s, checks the limiter/glue/balance blocks
-python3 tools/make_track.py            # ~2 min, writes audio/neon-drift.{ogg,mp3}
-python3 tools/analyze_track.py         # checks what it produced
+python3 tools/test_master.py                              # ~1s, checks the limiter/glue/balance blocks
+python3 tools/make_track.py --no-lead --soft-kit --drums 0.8 --hats 0.62 --out neon-drift-leadless
+python3 tools/analyze_track.py                            # checks audio/neon-drift-leadless.ogg by default
 ```
 
 `test_master.py` checks each master block against the property it needs — the lookahead

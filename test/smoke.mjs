@@ -26,7 +26,7 @@ const world = new S.World({ difficulty: 'ruthless' });
 world.spawnSnake({ name: 'Tester', skin: S.SKINS[0], player: true, bot: false, mass: 12 });
 
 let deaths = 0, respawns = 0, foodPeak = 0, segPeak = 0, topMass = 0;
-let wallDeaths = 0, cuts = 0, mutual = 0;
+let wallDeaths = 0, cuts = 0;
 let scoreDrift = 0, stepMs = 0;
 
 for (let i = 0; i < STEPS; i++) {
@@ -322,6 +322,63 @@ function testSpawnSafe() {
   assert(i >= 0 && !w.sweeper.mine[i], 'a snake never spawns on a mine cell');
 }
 
+function testFoodGridSync() {
+  const w = arena();
+  const s = make(w, 0, 0, 0, { mass: 40 });
+  // Place a pellet just inside the right edge of the bucket boundary at x = edge
+  // (outside mouth + f.r so it isn't eaten, inside reach so magnet pull drags it
+  // across the 140px cell boundary into the neighbor bucket).
+  const cell = w.foodGrid.cell;
+  const f = w.spawnFood(0, 0, 2.0, 4.0);
+  const startCell = w.foodGrid.index(f.x, f.y);
+  const edge = Math.floor((0 + w.foodGrid.bias) / cell) * cell - w.foodGrid.bias;
+  s.pts[0].x = edge - 22; s.pts[0].px = s.pts[0].x;
+  s.pts[0].y = 0; s.pts[0].py = 0;
+  f.x = edge + 3; f.y = 0;
+  w.rebuildFoodGrid();
+  const beforeCell = f._ci;
+  w.eatFood(s, 0.25); // magnet step pulls f ~10.4px left, crossing edge
+  assert(!f.eaten && f.x < edge, 'magnet pulls pellet across a foodGrid cell boundary');
+  assert(f._ci === w.foodGrid.index(f.x, f.y) && f._ci !== beforeCell,
+    'incremental foodGrid updates pellet bucket across boundary');
+  const oldHits = w.foodGrid.cells[beforeCell] || [];
+  assert(!oldHits.includes(f), 'old foodGrid bucket no longer contains moved pellet');
+
+  // Eating + compactFood removes pellet from both food[] and its foodGrid bucket
+  s.pts[0].x = f.x; s.pts[0].y = f.y;
+  const eatenCell = f._ci;
+  assert(w.eatFood(s, DT), 'eating the pellet succeeds');
+  w.compactFood();
+  assert(w.food.length === 0, 'compactFood removes eaten pellet from food[]');
+  assert((w.foodGrid.cells[eatenCell] || []).length === 0, 'compactFood removes eaten pellet from foodGrid');
+
+  // External direct mutation of food[] triggers automatic resync on next step()
+  w.spawnFood(50, 50, 1.0, 4.0);
+  w.food.length = 0;
+  w.step(DT);
+  const stray = w.foodGrid.query(50, 50, 20).filter((it) => it.x === 50 && it.y === 50);
+  assert(stray.length === 0, 'external food[] mutation resyncs foodGrid on next step');
+  assert(startCell >= 0, 'spawnFood assigns a valid foodGrid bucket index');
+}
+
+function testLeaderboardAndRank() {
+  const w = arena();
+  const a = make(w, -400, 0, 0, { name: 'Alpha', mass: 120 });
+  const b = make(w, 0, 0, 0, { name: 'Beta', mass: 300, player: true });
+  const c = make(w, 400, 0, 0, { name: 'Gamma', mass: 50 });
+  const top2 = w.leaderboard(2);
+  assert(top2.length === 2 && top2[0].id === b.id && top2[1].id === a.id,
+    'leaderboard(n) sorts descending and respects limit');
+  assert(top2[0].player === true && top2[1].player === false,
+    'leaderboard preserves player flag');
+  assert(w.rank(b) === 1 && w.rank(a) === 2 && w.rank(c) === 3,
+    'rank() matches sorted live positions');
+  w.killSnake(b, a);
+  assert(w.rank(b) === 3, 'rank() for a dead snake is alive count + 1');
+  const after = w.leaderboard(5);
+  assert(after.length === 2 && after[0].id === a.id, 'dead snakes are excluded from leaderboard');
+}
+
 console.log('--- rule tests ----------------------------------------------');
 testCutOff();
 testHeadOn();
@@ -337,6 +394,8 @@ testFlagGuard();
 testChord();
 testClearBoard();
 testSpawnSafe();
+testFoodGridSync();
+testLeaderboardAndRank();
 
 assert(alive.length >= world.diffCfg.bots - 2, 'arena stays stocked with snakes');
 assert(deaths > 0, 'snakes die (collisions and the wall are firing)');

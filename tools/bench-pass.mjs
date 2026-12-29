@@ -33,13 +33,15 @@ let want = 'both';
 let frames = 40;
 let look = '';
 let fidelity = '';
+let dprArg = 0;
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--view') want = process.argv[++i];
   else if (process.argv[i] === '--frames') frames = Number(process.argv[++i]);
   else if (process.argv[i] === '--look') look = process.argv[++i];
   else if (process.argv[i] === '--fidelity') fidelity = process.argv[++i];
+  else if (process.argv[i] === '--dpr') dprArg = Number(process.argv[++i]);
 }
-const names = Object.keys(VIEWS);
+const names = ['normal', 'worst'];
 const pick = want === 'both' ? names : [want];
 
 // LOOK overrides as an object literal for the page; values stay JS literals
@@ -47,7 +49,8 @@ const lookBody = lookLiteral(look);
 
 for (const key of pick) {
   const preset = VIEWS[key];
-  const { browser, tab } = await openPage(preset.w, preset.h);
+  const scale = dprArg || preset.dpr || 1;
+  const { browser, tab } = await openPage(preset.w, preset.h, scale);
   // the pinned scene truncates the cast, which can drop the player snake; a
   // player-only knob needs one, and marking a survivor changes its colours and
   // nameplate ink, not the workload, so the shares stay comparable
@@ -88,7 +91,10 @@ for (const key of pick) {
         R.LOOK[fk] = FID[fk];
         lookApplied.push(fk + '=' + FID[fk]);
       }
-      if (R.refreshPaints) R.refreshPaints();   // the level moved wash/cursor knobs? re-derive` : ''}
+      if (R.refreshPaints) R.refreshPaints();   // the level moved wash/cursor knobs? re-derive
+      R.maxDpr = '${fidelity}' === 'high' ? 2 : ('${fidelity}' === 'medium' ? 1.5 : 1.25);
+      R.resize();` : ''}
+      const curDpr = R.dpr;
 
       // a look that says "on your snake only" needs a player in the scene: the
       // pinned cast truncates the real one, and with no player such a look paints
@@ -109,24 +115,51 @@ for (const key of pick) {
                  p50: mid, p95: at(0.95), max: s[s.length - 1],
                  slow: s.filter((x) => x > 2 * mid).length };
       }
+      const dBound = w.radius + 45;
+      const bfx = Math.max(Math.abs(left), Math.abs(right));
+      const bfy = Math.max(Math.abs(top), Math.abs(bottom));
+      const insideArena = (bfx * bfx + bfy * bfy) <= dBound * dBound;
       const seq = ['background', 'grid', 'sweeper', 'boundary', 'food', 'snakes', 'overlay', 'effects', 'vignette'];
       function passes() {
         return {
-          background: function () { screenSpace(); ctx.fillStyle = '#050a18'; ctx.fillRect(0, 0, WW, HH); },
-          grid: function () { worldSpace(); R.drawGrid(ctx, w, left, top, right, bottom, zoom); },
-          sweeper: function () { worldSpace(); R.drawSweeper(ctx, w, left, top, right, bottom, zoom); },
-          boundary: function () { worldSpace(); R.drawBoundary(ctx, w, left, top, right, bottom, zoom); },
-          food: function () { worldSpace(); R.drawFood(ctx, w, left, top, right, bottom, zoom); },
-          snakes: function () { worldSpace(); R.drawSnakes(ctx, w, left, top, right, bottom, zoom, 1); },
-          overlay: function () { worldSpace(); R.drawSweeperOverlay(ctx, w, left, top, right, bottom, zoom); },
-          effects: function () { worldSpace(); R.drawEffects(ctx, w, left, top, right, bottom, zoom); },
+          background: function () {
+            ctx.setTransform(curDpr, 0, 0, curDpr, 0, 0);
+            ctx.fillStyle = insideArena ? '#170c1c' : '#050a18';
+            ctx.fillRect(0, 0, WW, HH);
+          },
+          grid: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawGrid(ctx, w, left, top, right, bottom, zoom);
+          },
+          sweeper: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawSweeper(ctx, w, left, top, right, bottom, zoom);
+          },
+          boundary: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawBoundary(ctx, w, left, top, right, bottom, zoom, insideArena);
+          },
+          food: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawFood(ctx, w, left, top, right, bottom, zoom);
+          },
+          snakes: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawSnakes(ctx, w, left, top, right, bottom, zoom, 1);
+          },
+          overlay: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawSweeperOverlay(ctx, w, left, top, right, bottom, zoom);
+          },
+          effects: function () {
+            ctx.setTransform(curDpr * zoom, 0, 0, curDpr * zoom, curDpr * (WW / 2 - camX * zoom), curDpr * (HH / 2 - camY * zoom));
+            R.drawEffects(ctx, w, left, top, right, bottom, zoom);
+          },
           vignette: function () {
-            screenSpace();
-            // the painter blits the baked sheet; R.vignette is null once the bake
-            // shipped, and a fillStyle of null is ignored, which left this pass
-            // painting an opaque full-canvas rect of whatever colour was last set
-            if (R.vignetteBitmap) ctx.drawImage(R.vignetteBitmap, 0, 0);
-            else { ctx.fillStyle = R.vignette; ctx.fillRect(0, 0, WW, HH); }
+            if (!R.LOOK.vignette) return;
+            if (!R.vignetteBitmap && !R.vignette) R.vignetteBitmap = R.bakeVignette(WW, HH);
+            if (R.vignetteBitmap) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(R.vignetteBitmap, 0, 0); }
+            else if (R.vignette) { ctx.setTransform(curDpr, 0, 0, curDpr, 0, 0); ctx.fillStyle = R.vignette; ctx.fillRect(0, 0, WW, HH); }
           },
         };
       }
@@ -229,14 +262,14 @@ for (const key of pick) {
       ctx.fillText = keepText;
 
       // how much of each pass's paint actually reaches the canvas
-      const devW = WW * dpr, devH = HH * dpr;
+      const devW = WW * curDpr, devH = HH * curDpr;
       let cellsOn = 0, washPx = 0, pelletsOn = 0, glowPx = 0, corePx = 0, culled = 0;
       let flagsOn = 0, minesOn = 0, numsOn = 0;
-      const c = sw.cell * dpr * zoom;
+      const c = sw.cell * curDpr * zoom;
       for (let i = 0; i < sw.w * sw.h; i++) {
         if (sw.state[i] === 0) continue;
-        const dx = dpr * (WW / 2 - camX * zoom) + dpr * zoom * (sw.ix0 + (i % sw.w)) * sw.cell;
-        const dy = dpr * (HH / 2 - camY * zoom) + dpr * zoom * (sw.iy0 + Math.floor(i / sw.w)) * sw.cell;
+        const dx = curDpr * (WW / 2 - camX * zoom) + curDpr * zoom * (sw.ix0 + (i % sw.w)) * sw.cell;
+        const dy = curDpr * (HH / 2 - camY * zoom) + curDpr * zoom * (sw.iy0 + Math.floor(i / sw.w)) * sw.cell;
         if (dx + c < 0 || dx > devW || dy + c < 0 || dy > devH) continue;
         cellsOn++;
         if (sw.state[i] === 2) flagsOn++;
@@ -244,12 +277,15 @@ for (const key of pick) {
         if (!sw.mine[i] && sw.adj[i] > 0) numsOn++;
         washPx += c * c;
       }
+      const gMul = R.LOOK.glowMul, gLod = zoom ? R.LOOK.glowMinPx : 0;
       for (const f of w.food) {
         if (f.eaten) continue;
         if (f.x < left || f.x > right || f.y < top || f.y > bottom) { culled++; continue; }
         pelletsOn++;
-        glowPx += Math.PI * Math.pow(f.r * 2.1, 2);
-        corePx += Math.PI * f.r * f.r;
+        if (gMul > 0 && f.r * gMul * 2 * zoom >= gLod) {
+          glowPx += Math.PI * Math.pow(f.r * gMul * curDpr * zoom, 2);
+        }
+        corePx += Math.PI * Math.pow(f.r * curDpr * zoom, 2);
       }
 
       let sum = 0;
@@ -260,7 +296,7 @@ for (const key of pick) {
         sweeperSplit: { total: cost.sweeper, wash: cost.sweeper - sweNoRect,
                   strokes: cost.sweeper - sweNoStroke, sheets: cost.sweeper - sweNoFill,
                   numbers: cost.sweeper - sweNoText },
-        cellsOn, washPx, flagsOn, minesOn, numsOn, pelletsOn, culled, glowPx, corePx, devW, devH, dpr, WW, HH, zoom,
+        cellsOn, washPx, flagsOn, minesOn, numsOn, pelletsOn, culled, glowPx, corePx, devW, devH, dpr: curDpr, WW, HH, zoom,
         look: lookApplied,
         veilMask: (() => { let nq = 0; const gq = R._veilGrid; if (gq) for (let qc = 0; qc < gq.length; qc++) if (gq[qc]) nq++; return nq; })(),
         veilCells: (() => { const gq = R._veilGrid; return gq ? gq.length : 0; })(),

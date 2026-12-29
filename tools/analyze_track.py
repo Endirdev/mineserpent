@@ -59,7 +59,7 @@ def band_energy(x, f0, f1):
 
 def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, 'audio', 'neon-drift.ogg')
+    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, 'audio', 'neon-drift-leadless.ogg')
     L, R = load(path)
     M = 0.5 * (L + R)
     dur = len(L) / SR

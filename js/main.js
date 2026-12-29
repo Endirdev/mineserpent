@@ -18,8 +18,8 @@
     play: el('play'), again: el('again'), mute: el('mute'), music: el('music'), menuMusic: el('menu-music'),
     gfx: el('gfx'), fidelity: el('fidelity'),
     length: el('stat-length'), kills: el('stat-kills'), rank: el('stat-rank'),
-    boost: el('boost-meter'), topbar: el('top-bar'), topfill: el('top-fill'),
-    toplen: el('top-len'), yours: el('yours'),
+    boost: el('boost-meter'), boostWrap: el('boostwrap'), topfill: el('top-fill'),
+    toplen: el('top-len'),
     deadTitle: el('dead-title'), deadBy: el('dead-by'),
     deadLength: el('dead-length'), deadKills: el('dead-kills'),
     deadRank: el('dead-rank'), deadTime: el('dead-time'),
@@ -459,21 +459,6 @@
   }
 
   // ------------------------------------------------------------- hud
-  // the mobile trigger mirrors the comma-joined media query in styles.css:
-  // narrow (portrait phone) or short (landscape phone) viewports get the
-  // compact HUD — a two-row leaderboard, hidden while dead. Read at HUD rate
-  // (5 Hz), so a rotation is picked up without a resize listener.
-  function isMobile() {
-    return mobileViewport;
-  }
-
-  // the player's own row when they sit outside the visible board: the same
-  // markup the board rows use, with the .you highlight
-  function youRowHtml(rank) {
-    return '<div class="row you"><span class="rk">' + rank + '</span><span class="nm">' +
-      escapeHtml(me.name) + '</span><span class="len">' + Math.round(me.score) + '</span></div>';
-  }
-
   var hudTick = 0;
   var hudLast = {
     boardHidden: null, topFill: '', topLen: '',
@@ -584,7 +569,7 @@
       }
       if (canBoost !== hudLast.canBoost) {
         hudLast.canBoost = canBoost;
-        dom.boost.parentNode.classList.toggle('ready', canBoost);
+        dom.boostWrap.classList.toggle('ready', canBoost);
       }
       var sw = world.sweeper;
       var sweptStr = sw.revealed + '/' + sw.safeTotal;
@@ -592,12 +577,6 @@
       var minesStr = String(Math.max(0, sw.minesTotal - sw.flags));
       if (minesStr !== hudLast.mines) { hudLast.mines = minesStr; dom.mines.textContent = minesStr; }
     }
-  }
-
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-    });
   }
 
   // ------------------------------------------------------------- dev tuning panel
@@ -620,7 +599,7 @@
   function buildTune() {
     var LK = window.MineserpentRender.LOOK;
     SHIPLOOK = {};
-    for (var k0 in LK) SHIPLOOK[k0] = LK[k0];
+    for (var k0 in LOOK0) SHIPLOOK[k0] = LOOK0[k0];
 
     var p = document.createElement('div');
     p.className = 'tune tune-off';   // hidden until K shows it: a bench or a QA run
@@ -730,7 +709,7 @@
   }
 
   function toggleTune() {
-    if (!tunePanel) return;
+    if (!tunePanel) buildTune();
     tuneOn = !tuneOn;
     if (tuneOn) tunePanel.classList.remove('tune-off');
     else tunePanel.classList.add('tune-off');
@@ -927,7 +906,6 @@
       world.diffCfg = S.DIFFICULTY[world.diff];
     }
   });
-  buildTune();
   R.init(canvas);
   requestAnimationFrame(frame);
 

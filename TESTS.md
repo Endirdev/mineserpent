@@ -18,16 +18,13 @@ deterministic rule checks: cut-offs, head-to-head, ring deaths, growth, boost co
 boost payout — plus the minefield: density, adjacent counts, dig/flag/chord behaviour,
 full-clear and spawn safety. It also asserts `world.step` stays well inside a 16.6 ms frame.
 
-If you have Chrome and puppeteer-core, a page-level QA run drives the real UI
-(menu, real mouse and keyboard events, HUD, kill feed, death card, respawn, mute) and
-writes screenshots to `/tmp/opencode/shots`.
-
 The phone layout has its own run: `node tools/mobile-check.mjs [dir]` loads the page
 at five viewports — tall, small and tiny phone, tablet portrait, and a wide phone,
 which is desktop-wide but phone-short, so they stress both halves of the `max-width
 720px, max-height 500px` trigger — and reports what overflows, what is clipping, how
-many leaderboard rows the HUD board carries there, and whether the panel hides while
-dead. It shoots one screenshot per viewport into <dir> (default
+many leaderboard rows the HUD board carries there, whether the panel hides while
+dead, and default graphics fidelity (`low` @ DPR 1.25 on phones, `high` on desktop).
+It shoots one screenshot per viewport into <dir> (default
 `/tmp/opencode/mobile-shots`) and exits non-zero on any failure.
 
 ## Performance
@@ -39,10 +36,12 @@ and a run after it play the same match and the numbers mean something:
 npm install --no-save puppeteer-core   # dev-only; the game itself has no deps
 node test/bench.mjs                    # medians for two scenarios, vs the saved baseline
 node test/bench.mjs --baseline         # re-record the baseline after a deliberate change
-node tools/bench-page.mjs              # real page in headless Chrome: step + draw per frame
+node tools/bench-page.mjs              # real page in headless Chrome: step, draw record, rAF pacing
+node tools/bench-page.mjs --mobile     # 390x844 @ dpr 2, 6x CPU throttling
 node tools/bench-draw.mjs              # painter-only: one fixed scene, 300 draws as a batch
 node tools/bench-draw.mjs --baseline   # re-record; also prints frame p50/p95/max
-node tools/bench-pass.mjs              # what each pass of a frame is worth, both cameras
+node tools/bench-pass.mjs              # what each pass of a frame is worth, normal + worst cameras
+node tools/bench-pass.mjs --view mobile --fidelity low  # phone viewport at Low (dpr 1.25)
 node tools/pixel-diff.mjs . 9e21ae7    # two painters, one scene: how many pixels moved
 node tools/bench-pacing.mjs --simhz=144  # frame pacing emulating a 144Hz display
 node tools/bench-pass.mjs --look glass=false,veilAlpha=0  # price a dialled look
@@ -326,6 +325,37 @@ three burst amplifiers that grow the work:
 −19.1% stressed, draw unregressed. What is left is `moveBody` (26% of a
 match step, 53% stressed — sqrt-bound by the exact-spacing constraint,
 already the documented ceiling) and the seg-grid bucket walk itself.
+
+### Mobile & desktop 60 FPS pass (`495a821`)
+
+Under a 390×844 @ DPR 2 mobile trace with continuous `touchmove` dragging and
+6×–8× CPU throttling, the game fell to 32.8 FPS (6×) / 21.9 FPS (8×) with grown
+snakes, plus 131 Layouts / 132 Style Recalculations / 262 Paints (113.4 ms) per
+4 s from HUD width transitions, `innerHTML` leaderboard rebuilds, and
+`getBoundingClientRect()` on touch events.
+
+Key changes shipped:
+- **Simulation (`js/core.js`):** incremental `foodGrid` (maintained on spawn,
+  eat, and magnet pull with automatic fallback sync on direct `food[]`
+  mutations), inlined row-major grid scans, precomputed 17-heading trig table
+  in center-out order, persistent `segPool`, and in-place corpse compaction.
+- **Renderer (`js/render.js`):** adaptive CSS-px polyline decimation
+  (`decimatePx`), constant-13px screen-space nameplates, conditional circular
+  arena clipping, inside-arena boundary wash merged into the opaque background
+  fill, CSS-px `glowMinPx` / `numMinPx`, `foodGrid`-culled `drawFood`,
+  `LOOK.vignette` toggle, `maxDpr` support, and cached minimap layer.
+- **DOM / CSS / Touch & defaults (`styles.css`, `js/main.js`):**
+  `touch-action: none` + passive `touchmove`, cached canvas rect/viewport
+  metrics, `transform: scaleX()` bars (transitions disabled on mobile),
+  `contain: layout style`, disabled mobile card `backdrop-filter`, pooled
+  leaderboard DOM rows with staggered minimap draws, mobile default to Low
+  (`1.25x` DPR, solid bots, no vignette), and 2-step mobile catch-up cap.
+
+Current re-recorded baselines (`495a821`):
+- `test/bench.mjs`: `match` **0.736 ms/step** (p95 0.908 ms), `stress` **2.263 ms/step** (p95 3.106 ms)
+- `tools/bench-draw.mjs`: **3.743 ms/frame** (p50 3.70, p95 3.90, max 4.30 ms, minimap **0.012 ms**)
+- `tools/bench-page.mjs`: `game` step 0.25 / draw 0.23 ms, `stressed` step 0.76 / draw 0.36 ms (`~60 fps`)
+- 6× / 8× CPU mobile trace (grown snakes): **60.0 FPS** (6×, 0/252 >25 ms) and **59.5 FPS** (8×, 1/252 >25 ms)
 
 ### Shapes that were measured and did not pay
 

@@ -71,6 +71,7 @@ export const VIEW = `
 export const VIEWS = {
   normal: { w: 1280, h: 720, zoom: 0.7, camera: 'snake', reveal: 'bench' },
   worst: { w: 2560, h: 1440, zoom: 0.4, camera: 'center', reveal: 'full' },
+  mobile: { w: 390, h: 844, dpr: 2, zoom: 0.7, camera: 'snake', reveal: 'bench' },
 };
 
 // a --look "bandMul=2.7,glass=false" string as an object-literal body for the page,
@@ -91,13 +92,15 @@ export function lookLiteral(str) {
 }
 
 export async function openPage(vw, vh, scale) {
+  const dpr = scale || 1;
+  const mobile = vw <= 720 || vh <= 500;
   const browser = await puppeteer.launch({
     executablePath: chrome,
     headless: true,
-    args: ['--no-sandbox', '--window-size=' + vw + ',' + vh, '--disable-gpu', '--force-device-scale-factor=' + (scale || 1)],
+    args: ['--no-sandbox', '--window-size=' + vw + ',' + vh, '--disable-gpu', '--force-device-scale-factor=' + dpr],
   });
   const tab = await browser.newPage();
-  await tab.setViewport({ width: vw, height: vh });
+  await tab.setViewport({ width: vw, height: vh, deviceScaleFactor: dpr, isMobile: mobile, hasTouch: mobile });
   await tab.goto(page, { waitUntil: 'load' });
   return { browser, tab, vw, vh };
 }
