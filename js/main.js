@@ -23,7 +23,15 @@
     deadTitle: el('dead-title'), deadBy: el('dead-by'),
     deadLength: el('dead-length'), deadKills: el('dead-kills'),
     deadRank: el('dead-rank'), deadTime: el('dead-time'),
-    swept: el('stat-swept'), mines: el('stat-mines'), deadSwept: el('dead-swept')
+    swept: el('stat-swept'), mines: el('stat-mines'), deadSwept: el('dead-swept'),
+    // touch HUD: status card, thumb pad, pause sheet
+    mLength: el('m-length'), mRank: el('m-rank'), mOf: el('m-of'), mKills: el('m-kills'),
+    mLeader: el('m-leader'), mLeaderName: el('m-leader-name'), mLeaderLen: el('m-leader-len'),
+    mLeaderFill: el('m-leader-fill'), mMines: el('m-mines'), mSwept: el('m-swept'),
+    boostBtn: el('boostbtn'), digBtn: el('digbtn'), flagBtn: el('flagbtn'),
+    pause: el('pause'), pauseBtn: el('pausebtn'), resume: el('resume'),
+    pSound: el('p-sound'), pMusic: el('p-music'), pGfx: el('p-gfx'), pQuit: el('p-quit'),
+    deadMenu: el('dead-menu'), skinName: el('skin-name'), diffNote: el('diff-note'), howto: el('howto')
   };
 
   // ------------------------------------------------------------- sound
@@ -163,6 +171,7 @@
     cam.x = me.x(); cam.y = me.y(); cam.zoom = targetZoom();
     dom.menu.classList.add('hidden');
     dom.dead.classList.add('hidden');
+    dom.pause.classList.add('hidden');
     dom.hud.classList.remove('hidden');
     sfx.start();
     sfx.spawn();
@@ -249,13 +258,13 @@
     if (x === undefined) { x = me.x(); y = me.y(); }   // keys / buttons: where you are
     if (flag) {
       var f = world.flagCell(me, x, y);
-      if (f === 'flag') sfx.blip(360, 0.07, 0.06, 'square');
-      else if (f === 'unflag') sfx.blip(300, 0.05, 0.05, 'square');
+      if (f === 'flag') { sfx.blip(360, 0.07, 0.06, 'square'); buzz(12); }
+      else if (f === 'unflag') { sfx.blip(300, 0.05, 0.05, 'square'); buzz(8); }
     } else {
       var r = world.digCell(me, x, y);
       if (r === 'boom') sfx.blip(90, 0.5, 0.4, 'sawtooth');
-      else if (r === 'chord') sfx.blip(980, 0.09, 0.07, 'triangle');
-      else if (r) sfx.blip(720, 0.06, 0.06, 'sine');
+      else if (r === 'chord') { sfx.blip(980, 0.09, 0.07, 'triangle'); buzz(14); }
+      else if (r) { sfx.blip(720, 0.06, 0.06, 'sine'); buzz(10); }
     }
   }
 
@@ -264,6 +273,9 @@
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;   // let the menu fields type
     if (e.code === 'Space' || e.code === 'ShiftLeft') { input.keyBoost = true; e.preventDefault(); }
     if (e.key === 'Escape' && state !== 'menu') toMenu();
+    if ((e.key === 'p' || e.key === 'P') && !input.keys[e.key]) {
+      if (state === 'paused') resumeGame(); else pauseGame();
+    }
     if (e.key === 'm' || e.key === 'M') toggleMute();
     // digging on key-hold auto-repeat would fire every frame: only take fresh presses
     if ((e.key === 's' || e.key === 'S' || e.key === '.') && !input.keys[e.key]) trySweeper(false);
@@ -277,50 +289,151 @@
     delete input.keys[e.key];
   });
 
-  // touch: drag to steer, the on-screen button to boost
+  // touch: drag anywhere on the board to steer, the thumb pad to boost / dig / flag.
   // CSS touch-action: none on #game prevents browser panning/zooming on the compositor
   // thread, so touchmove can be passive (zero input-blocking stalls on mobile).
+  // Steering follows one finger by identifier: e.touches[0] is whichever finger
+  // landed first anywhere on the page, so holding Boost and then dragging used to
+  // steer toward the Boost button instead of the dragging finger.
+  var steerId = null;
+  function steerFrom(t) {
+    input.mx = t.clientX - canvasLeft;
+    input.my = t.clientY - canvasTop;
+  }
+  function findTouch(list, id) {
+    for (var i = 0; i < list.length; i++) if (list[i].identifier === id) return list[i];
+    return null;
+  }
   canvas.addEventListener('touchstart', handleTouch, { passive: false });
   canvas.addEventListener('touchmove', handleTouchMove, { passive: true });
+  canvas.addEventListener('touchend', handleTouchEnd, { passive: true });
+  canvas.addEventListener('touchcancel', handleTouchEnd, { passive: true });
   function handleTouch(e) {
     e.preventDefault();
     touchSeen = true;
-    var t = e.touches[0];
-    input.mx = t.clientX - canvasLeft;
-    input.my = t.clientY - canvasTop;
+    // the newest finger on the board takes the steering
+    var t = e.changedTouches[0];
+    steerId = t.identifier;
+    steerFrom(t);
     // touch has no pointer parked on a square: the cursor goes back to the head
     if (world) world.hover = null;
   }
   function handleTouchMove(e) {
-    touchSeen = true;
-    var t = e.touches[0];
-    input.mx = t.clientX - canvasLeft;
-    input.my = t.clientY - canvasTop;
-    if (world) world.hover = null;
+    if (steerId === null) return;
+    var t = findTouch(e.changedTouches, steerId);
+    if (t) steerFrom(t);
   }
-  el('boostbtn').addEventListener('touchstart', function (e) { e.preventDefault(); input.boost = true; }, { passive: false });
-  el('boostbtn').addEventListener('touchend', function (e) { e.preventDefault(); input.boost = false; }, { passive: false });
-  el('boostbtn').addEventListener('mousedown', function () { input.boost = true; });
-  el('boostbtn').addEventListener('mouseup', function () { input.boost = false; });
+  function handleTouchEnd(e) {
+    if (steerId === null || !findTouch(e.changedTouches, steerId)) return;
+    // hand the steering to another finger still on the board; with none left the
+    // last aim stands, so the snake keeps its heading
+    var rest = e.targetTouches;
+    steerId = rest.length ? rest[rest.length - 1].identifier : null;
+    if (steerId !== null) steerFrom(rest[rest.length - 1]);
+  }
 
-  // touch dig/flag buttons (desktop uses the S / F keys)
-  el('digbtn').addEventListener('touchstart', function (e) { e.preventDefault(); trySweeper(false); }, { passive: false });
-  el('flagbtn').addEventListener('touchstart', function (e) { e.preventDefault(); trySweeper(true); }, { passive: false });
-  el('digbtn').addEventListener('mousedown', function () { trySweeper(false); });
-  el('flagbtn').addEventListener('mousedown', function () { trySweeper(true); });
+  // a short tick under the thumb on phones that support it
+  function buzz(pattern) {
+    if (!touchSeen || !navigator.vibrate) return;
+    try { navigator.vibrate(pattern); } catch (e) { }
+  }
+
+  // thumb-pad buttons: pressed state while held, one action per press
+  function padButton(btn, down, up) {
+    var held = false;
+    function press() { held = true; btn.classList.add('on'); down(); }
+    function release() {
+      if (!held) return;
+      held = false;
+      btn.classList.remove('on');
+      if (up) up();
+    }
+    btn.addEventListener('touchstart', function (e) { e.preventDefault(); touchSeen = true; press(); }, { passive: false });
+    btn.addEventListener('touchend', function (e) { e.preventDefault(); release(); }, { passive: false });
+    btn.addEventListener('touchcancel', release);
+    btn.addEventListener('mousedown', function (e) { if (e.button === 0) press(); });
+    btn.addEventListener('mouseup', release);
+    btn.addEventListener('mouseleave', release);
+  }
+  padButton(dom.boostBtn, function () { input.boost = true; }, function () { input.boost = false; });
+  // dig / flag act on the cell under the head (desktop also has the S / F keys)
+  padButton(dom.digBtn, function () { trySweeper(false); });
+  padButton(dom.flagBtn, function () { trySweeper(true); });
 
   function toMenu() {
     state = 'menu';
+    input.boost = false;
     dom.menu.classList.remove('hidden');
     dom.hud.classList.add('hidden');
     dom.dead.classList.add('hidden');
+    dom.pause.classList.add('hidden');
+    paintSegs();
+    if (window.MineserpentMusic) window.MineserpentMusic.duck(false);
   }
+
+  // ------------------------------------------------------------- pause
+  // The simulation stands still while the sheet is up (frame() skips world.step);
+  // the board keeps drawing behind the glass.
+  function pauseGame() {
+    if (state !== 'playing' || !me || me.dead) return;
+    state = 'paused';
+    input.boost = false; input.keyBoost = false; input.midBoost = false;
+    dom.boostBtn.classList.remove('on');
+    dom.pause.classList.remove('hidden');
+    if (window.MineserpentMusic) window.MineserpentMusic.duck(true);
+  }
+  function resumeGame() {
+    if (state !== 'paused') return;
+    state = 'playing';
+    dom.pause.classList.add('hidden');
+    if (window.MineserpentMusic) window.MineserpentMusic.duck(false);
+  }
+  dom.pauseBtn.addEventListener('click', pauseGame);
+  dom.resume.addEventListener('click', resumeGame);
+  dom.pQuit.addEventListener('click', toMenu);
+  // switching apps on a phone must not leave the snake driving blind
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden && mobileViewport) pauseGame();
+  });
 
   function toggleMute() {
     sfx.setMuted(!sfx.muted);
     dom.mute.textContent = sfx.muted ? 'Sound: off' : 'Sound: on';
     dom.mute.classList.toggle('off', sfx.muted);
+    paintToggle(dom.pSound, !sfx.muted, sfx.muted ? 'Off' : 'On');
   }
+  function paintToggle(btn, on, label) {
+    btn.classList.toggle('off', !on);
+    btn.querySelector('b').textContent = label;
+  }
+
+  // ------------------------------------------------------------- segmented controls
+  // Each .seg drives the hidden <select> it names, so every reader of
+  // dom.difficulty.value / dom.fidelity.value (and the change listeners) is unchanged.
+  var DIFF_NOTE = { chill: 'forgiving, fewer snakes', classic: 'standard crowd', ruthless: 'mean, fast, hungry' };
+  var segs = document.querySelectorAll('.seg');
+  function paintSegs() {
+    for (var i = 0; i < segs.length; i++) {
+      var sel = el(segs[i].getAttribute('data-for'));
+      var bs = segs[i].querySelectorAll('button');
+      for (var j = 0; j < bs.length; j++) {
+        var on = bs[j].getAttribute('data-v') === sel.value;
+        bs[j].classList.toggle('on', on);
+        bs[j].setAttribute('aria-checked', on ? 'true' : 'false');
+      }
+    }
+    if (dom.diffNote) dom.diffNote.textContent = DIFF_NOTE[dom.difficulty.value] || '';
+  }
+  Array.prototype.forEach.call(segs, function (seg) {
+    var sel = el(seg.getAttribute('data-for'));
+    seg.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b || sel.value === b.getAttribute('data-v')) return;
+      sel.value = b.getAttribute('data-v');
+      sel.dispatchEvent(new Event('change'));
+      paintSegs();
+    });
+  });
 
   // ------------------------------------------------------- graphics fidelity
   // A level says what it turns off against the shipped LOOK table; a switch writes
@@ -370,6 +483,8 @@
     }
     dom.fidelity.value = level;
     dom.gfx.textContent = 'Graphics: ' + level;
+    paintToggle(dom.pGfx, true, level.charAt(0).toUpperCase() + level.slice(1));
+    paintSegs();
     if (savePref) {
       try { localStorage.setItem('mineserpent.fidelity', level); } catch (e) { }
     }
@@ -388,22 +503,29 @@
   setFidelity(defaultFidelity(), false);
   dom.fidelity.addEventListener('change', function () { setFidelity(dom.fidelity.value, true); });
   dom.gfx.addEventListener('click', cycleFidelity);
+  dom.pGfx.addEventListener('click', cycleFidelity);
+  dom.pSound.addEventListener('click', toggleMute);
 
   // ------------------------------------------------------------- skin picker
   function buildSkins() {
     S.SKINS.forEach(function (sk, i) {
       var b = document.createElement('button');
       b.className = 'skin';
+      b.type = 'button';
       b.title = sk.name;
-      b.style.background = 'linear-gradient(135deg,' + sk.a + ' 0 50%,' + sk.b + ' 50% 100%)';
+      b.setAttribute('aria-label', sk.name);
+      // banded like the body it paints, with a glossy highlight
+      b.style.background = 'radial-gradient(circle at 34% 28%, rgba(255,255,255,0.38), rgba(255,255,255,0) 46%),' +
+        'repeating-linear-gradient(135deg,' + sk.a + ' 0 8px,' + sk.b + ' 8px 16px)';
       b.addEventListener('click', function () {
         selectedSkin = i;
         var all = dom.skins.querySelectorAll('.skin');
         for (var k = 0; k < all.length; k++) all[k].classList.remove('sel');
         b.classList.add('sel');
+        dom.skinName.textContent = sk.name;
       });
       dom.skins.appendChild(b);
-      if (i === 0) b.classList.add('sel');
+      if (i === 0) { b.classList.add('sel'); dom.skinName.textContent = sk.name; }
     });
   }
 
@@ -515,24 +637,32 @@
     }
     if (phase !== 0) return;
     var mobile = mobileViewport;
+    // the two layouts write different nodes: crossing the breakpoint (a phone
+    // rotating, a window resized) forgets the cache so the new one paints in full
+    if (hudLast.mode !== mobile) hudLast = { mode: mobile };
     var board = world.leaderboard(mobile ? 2 : 10);
     var myRank = (me && !me.dead) ? world.rank(me) : 0;
     var topMass = board.length ? board[0].mass : 1;
-    var topLblStr, topLenVal, topYou;
+    var topRatio = Math.min(1, me && !me.dead ? me.mass / topMass : 0);
+    var topFillStr = 'scaleX(' + topRatio.toFixed(3) + ')';
+
     if (mobile) {
+      // the status card names whoever is #1 — or, when that is you, who is
+      // chasing you at #2
+      var lblStr, lenVal, you = false, lead = false;
       if (board.length > 1 && board[0].player) {
-        topLblStr = '#2 ' + board[1].name;
-        topLenVal = board[1].mass;
-        topYou = false;
+        lblStr = '#2 ' + board[1].name; lenVal = board[1].mass; lead = true;
       } else if (board.length) {
-        topLblStr = '#1 ' + board[0].name;
-        topLenVal = board[0].mass;
-        topYou = !!board[0].player;
+        lblStr = '#1 ' + board[0].name; lenVal = board[0].mass; you = !!board[0].player; lead = you;
       } else {
-        topLblStr = 'Best:';
-        topLenVal = 0;
-        topYou = false;
+        lblStr = '#1'; lenVal = 0;
       }
+      if (lblStr !== hudLast.topLbl) { hudLast.topLbl = lblStr; dom.mLeaderName.textContent = lblStr; }
+      var cls = 'tb-leader' + (you ? ' you' : '') + (lead ? ' lead' : '');
+      if (cls !== hudLast.topYou) { hudLast.topYou = cls; dom.mLeader.className = cls; }
+      var lenTop = String(Math.round(lenVal));
+      if (lenTop !== hudLast.topLen) { hudLast.topLen = lenTop; dom.mLeaderLen.textContent = lenTop; }
+      if (topFillStr !== hudLast.topFill) { hudLast.topFill = topFillStr; dom.mLeaderFill.style.transform = topFillStr; }
     } else {
       var entries = _boardEntries;
       var en = 0;
@@ -549,54 +679,46 @@
       }
       entries.length = en;
       syncBoardRows(entries);
-      topLblStr = 'Best:';
-      topLenVal = topMass;
-      topYou = false;
+      if (hudLast.topLbl !== 'Best:') { hudLast.topLbl = 'Best:'; dom.topLbl.textContent = 'Best:'; dom.topHint.classList.remove('you'); }
+      if (topFillStr !== hudLast.topFill) { hudLast.topFill = topFillStr; dom.topfill.style.transform = topFillStr; }
+      var topLenStr = String(Math.round(topMass));
+      if (topLenStr !== hudLast.topLen) { hudLast.topLen = topLenStr; dom.toplen.textContent = topLenStr; }
     }
 
-    if (topLblStr !== hudLast.topLbl) {
-      hudLast.topLbl = topLblStr;
-      dom.topLbl.textContent = topLblStr;
-    }
-    if (topYou !== hudLast.topYou) {
-      hudLast.topYou = topYou;
-      dom.topHint.classList.toggle('you', topYou);
-    }
-    var topRatio = Math.min(1, me && !me.dead ? me.mass / topMass : 0);
-    var topFillStr = 'scaleX(' + topRatio.toFixed(3) + ')';
-    if (topFillStr !== hudLast.topFill) {
-      hudLast.topFill = topFillStr;
-      dom.topfill.style.transform = topFillStr;
-    }
-    var topLenStr = String(Math.round(topLenVal));
-    if (topLenStr !== hudLast.topLen) {
-      hudLast.topLen = topLenStr;
-      dom.toplen.textContent = topLenStr;
-    }
+    if (!me) return;
+    var lenStr = String(Math.round(me.score));
+    var killsStr = String(me.kills);
+    var rankStr = String(myRank || world.rank(me));
+    var sw = world.sweeper;
+    var minesStr = String(Math.max(0, sw.minesTotal - sw.flags));
+    var canBoost = me.mass > CFG.snake.boostMinMass;
+    var fuel = Math.max(0, Math.min(1, (me.mass - CFG.snake.boostMinMass) / (CFG.snake.boostMinMass * 2)));
 
-    if (me) {
-      var lenStr = String(Math.round(me.score));
+    if (mobile) {
+      if (lenStr !== hudLast.length) { hudLast.length = lenStr; dom.mLength.textContent = lenStr; }
+      if (killsStr !== hudLast.kills) { hudLast.kills = killsStr; dom.mKills.textContent = killsStr; }
+      if (rankStr !== hudLast.rank) { hudLast.rank = rankStr; dom.mRank.textContent = '#' + rankStr; }
+      var alive = 0;
+      for (var a = 0; a < world.snakes.length; a++) if (!world.snakes[a].dead) alive++;
+      var ofStr = '/' + alive;
+      if (ofStr !== hudLast.of) { hudLast.of = ofStr; dom.mOf.textContent = ofStr; }
+      if (minesStr !== hudLast.mines) { hudLast.mines = minesStr; dom.mMines.textContent = minesStr; }
+      var pct = sw.safeTotal ? 100 * sw.revealed / sw.safeTotal : 0;
+      var sweptStr = (pct > 0 && pct < 10 ? pct.toFixed(1) : String(Math.floor(pct))) + '%';
+      if (sweptStr !== hudLast.swept) { hudLast.swept = sweptStr; dom.mSwept.textContent = sweptStr; }
+      // the ring around Boost is the fuel gauge
+      var fuelStr = fuel.toFixed(2);
+      if (fuelStr !== hudLast.boost) { hudLast.boost = fuelStr; dom.boostBtn.style.setProperty('--fuel', fuelStr); }
+      if (canBoost !== hudLast.canBoost) { hudLast.canBoost = canBoost; dom.boostBtn.classList.toggle('dry', !canBoost); }
+    } else {
       if (lenStr !== hudLast.length) { hudLast.length = lenStr; dom.length.textContent = lenStr; }
-      var killsStr = String(me.kills);
       if (killsStr !== hudLast.kills) { hudLast.kills = killsStr; dom.kills.textContent = killsStr; }
-      var rankStr = String(myRank || world.rank(me));
       if (rankStr !== hudLast.rank) { hudLast.rank = rankStr; dom.rank.textContent = rankStr; }
-      var canBoost = me.mass > CFG.snake.boostMinMass;
-      var fuel = (me.mass - CFG.snake.boostMinMass) / (CFG.snake.boostMinMass * 2);
-      var boostRatio = Math.max(0.03, Math.min(1, fuel));
-      var boostStr = 'scaleX(' + boostRatio.toFixed(2) + ')';
-      if (boostStr !== hudLast.boost) {
-        hudLast.boost = boostStr;
-        dom.boost.style.transform = boostStr;
-      }
-      if (canBoost !== hudLast.canBoost) {
-        hudLast.canBoost = canBoost;
-        dom.boostWrap.classList.toggle('ready', canBoost);
-      }
-      var sw = world.sweeper;
-      var sweptStr = sw.revealed + '/' + sw.safeTotal;
-      if (sweptStr !== hudLast.swept) { hudLast.swept = sweptStr; dom.swept.textContent = sweptStr; }
-      var minesStr = String(Math.max(0, sw.minesTotal - sw.flags));
+      var boostStr = 'scaleX(' + Math.max(0.03, fuel).toFixed(2) + ')';
+      if (boostStr !== hudLast.boost) { hudLast.boost = boostStr; dom.boost.style.transform = boostStr; }
+      if (canBoost !== hudLast.canBoost) { hudLast.canBoost = canBoost; dom.boostWrap.classList.toggle('ready', canBoost); }
+      var sweptD = sw.revealed + '/' + sw.safeTotal;
+      if (sweptD !== hudLast.swept) { hudLast.swept = sweptD; dom.swept.textContent = sweptD; }
       if (minesStr !== hudLast.mines) { hudLast.mines = minesStr; dom.mines.textContent = minesStr; }
     }
   }
@@ -778,7 +900,8 @@
     acc += dt;
 
     var lerp = 1;
-    if (world && state !== 'menu') {
+    if (state === 'paused') acc = 0;   // a paused board stands still; no backlog on resume
+    if (world && state !== 'menu' && state !== 'paused') {
       var maxSteps = mobileViewport ? 2 : 4;
       var steps = 0;
       while (acc >= STEP && steps < maxSteps) { world.step(STEP); acc -= STEP; steps++; }
@@ -847,6 +970,7 @@
       shake = 14;
       flash = 0.9;
       sfx.death();
+      buzz([60, 40, 120]);
       showDeath(pendingDeathKiller, pendingDeathCause);
       pendingDeathKiller = null;
       pendingKillerId = null;
@@ -900,6 +1024,7 @@
     dom.music.textContent = 'Music: ' + (on ? 'on' : 'off');
     dom.music.classList.toggle('off', !on);
     dom.menuMusic.checked = on;
+    paintToggle(dom.pMusic, on, on ? 'On' : 'Off');
   }
   M.loadPreference();
   paintMusicButtons();
@@ -908,11 +1033,17 @@
     paintMusicButtons();
     if (dom.menuMusic.checked) M.start();
   });
-  dom.music.addEventListener('click', function () {
+  dom.music.addEventListener('click', toggleMusic);
+  dom.pMusic.addEventListener('click', toggleMusic);
+  function toggleMusic() {
     M.setEnabled(!M.isEnabled());
     paintMusicButtons();
     if (M.isEnabled()) M.start();
-  });
+  }
+  dom.deadMenu.addEventListener('click', toMenu);
+  paintSegs();
+  // the controls list is worth showing up front where there is room for it
+  if (!mobileViewport && window.innerHeight >= 860) dom.howto.open = true;
 
   dom.play.addEventListener('click', function () { sfx.start(); newRun(); });
   dom.again.addEventListener('click', function () {

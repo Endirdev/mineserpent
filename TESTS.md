@@ -22,12 +22,16 @@ The phone & tablet layout has its own run: `node tools/mobile-check.mjs [dir]` l
 the page at seven viewports — tall, small, tiny and wide phone, tablet portrait and
 landscape (as touch devices), and a desktop control — stressing all branches of the
 `(max-width: 720px), (max-height: 500px), (pointer: coarse)` trigger. It verifies
-layout overflow/clipping, that the leaderboard panel is hidden and `#top-hint`
-shows a single-line `#1 <name> <score>` readout on phones and tablets (10+ row
-leaderboard and `Best:` on desktop), touch-button visibility, and default graphics
-fidelity (`low` @ DPR 1.25 on phones/tablets, `high` on desktop). It shoots one
-screenshot per viewport into <dir> (default `/tmp/opencode/mobile-shots`) and exits
-non-zero on any failure.
+layout overflow/clipping on the menu, HUD, pause sheet and death card; that the
+touch HUD (status card, pause button, round minimap, thumb pad) is shown with
+44px+ touch targets and no two pieces overlapping; that the status card's leader
+line is a single-line `#1 <name> <score>` (or `#2 …` once you lead); that Play is on
+screen without scrolling; that holding Boost with one finger while dragging with
+another steers toward the dragging finger; that pause freezes `world.time` until
+Resume; and default graphics fidelity (`low` @ DPR 1.25 on phones/tablets). The
+desktop control checks the 10+ row leaderboard, `Best:`, hidden touch HUD and
+`high` fidelity. It shoots menu / game / pause / death screenshots per viewport into
+<dir> (default `/tmp/opencode/mobile-shots`) and exits non-zero on any failure.
 
 ## Performance
 

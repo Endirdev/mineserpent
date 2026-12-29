@@ -2,9 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="description" content="Mineserpent: an offline Slither.io clone that runs entirely in your browser. Grow by eating, cut snakes off to make them burst, with synthwave soundtrack by the same author. No server, no account, no build step.">
 <meta name="theme-color" content="#050a18">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta property="og:title" content="Mineserpent">
 <meta property="og:description" content="Offline Slither.io clone, playable in any browser. Eat, grow, cut off, survive. Original synthwave soundtrack included.">
 <meta property="og:type" content="website">
@@ -13,11 +16,32 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+
+<!-- one sprite of line icons, referenced by <use href="#i-…"> everywhere below -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.5 2 4.5 13.5h6.5L10 22l9.5-12h-6.5z" fill="currentColor"/></symbol>
+    <symbol id="i-dig" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3.5 20.5 6"/><path d="M19.2 4.8 12.5 11.5"/><path d="M10.2 9.2l4.6 4.6-3.6 3.6a3.2 3.2 0 0 1-4.5 0l-.1-.1a3.2 3.2 0 0 1 0-4.5z" fill="currentColor" fill-opacity=".25"/></g></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 21V3.5"/><path d="M6 4h11.5l-2.6 4.5 2.6 4.5H6z" fill="currentColor" fill-opacity=".35"/></g></symbol>
+    <symbol id="i-mine" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5.5" fill="currentColor"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></g></symbol>
+    <symbol id="i-crown" viewBox="0 0 24 24"><path d="M3 7.5l4.6 4.2L12 4.5l4.4 7.2L21 7.5 19.2 19H4.8z" fill="currentColor"/></symbol>
+    <symbol id="i-rank" viewBox="0 0 24 24"><g fill="currentColor"><rect x="9.5" y="5" width="5" height="15" rx="1"/><rect x="3" y="10" width="5" height="10" rx="1" opacity=".7"/><rect x="16" y="13" width="5" height="7" rx="1" opacity=".5"/></g></symbol>
+    <symbol id="i-kill" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></g></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2"><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M9.2 3.5v17M14.8 3.5v17M3.5 9.2h17M3.5 14.8h17"/></g></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><g fill="currentColor"><rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/></g></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></g></symbol>
+    <symbol id="i-music" viewBox="0 0 24 24"><g fill="currentColor"><path d="M9 17.5V6l11-2.5v11" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><ellipse cx="6.5" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17.5" cy="14.5" rx="3" ry="2.5"/></g></symbol>
+    <symbol id="i-gfx" viewBox="0 0 24 24"><path d="M12 2.5l2.3 6.2 6.2 2.3-6.2 2.3L12 19.5l-2.3-6.2L3.5 11l6.2-2.3z" fill="currentColor"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/></symbol>
+  </defs>
+</svg>
+
 <canvas id="game"></canvas>
 <div id="flash"></div>
 
 <!-- ---------- HUD ---------- -->
 <div id="hud" class="hidden">
+  <!-- desktop: stat column, leaderboard, controls strip -->
   <div id="stats">
     <div class="stat"><span class="k">Length</span><span class="v" id="stat-length">0</span></div>
     <div id="top">
@@ -43,9 +67,6 @@
       <div class="lbl">Boost <span>space / middle click</span></div>
       <div class="bar"><div id="boost-meter"></div></div>
     </div>
-    <button id="boostbtn">Boost</button>
-    <button id="digbtn" class="ghost">Dig</button>
-    <button id="flagbtn" class="ghost">Flag</button>
   </div>
 
   <div id="hud-foot">
@@ -55,71 +76,163 @@
     <button id="gfx" class="ghost">Graphics: high</button>
     <button id="quit" class="ghost">Quit</button>
   </div>
+
+  <!-- touch: one glass status card, a pause button, and a thumb pad -->
+  <div id="tbar">
+    <div class="tb-main">
+      <div class="tb-len"><span class="k">Length</span><b id="m-length">0</b></div>
+      <div class="tb-chips">
+        <span class="chip"><svg><use href="#i-rank"/></svg><b id="m-rank">-</b><i id="m-of">/0</i></span>
+        <span class="chip"><svg><use href="#i-kill"/></svg><b id="m-kills">0</b></span>
+      </div>
+    </div>
+    <div class="tb-leader" id="m-leader"><svg><use href="#i-crown"/></svg><span id="m-leader-name">#1</span><b id="m-leader-len">0</b></div>
+    <div class="tb-bar"><div id="m-leader-fill"></div></div>
+    <div class="tb-sweep">
+      <span class="chip mine"><svg><use href="#i-mine"/></svg><b id="m-mines">0</b><i>left</i></span>
+      <span class="chip sweep"><svg><use href="#i-grid"/></svg><b id="m-swept">0%</b><i>swept</i></span>
+    </div>
+  </div>
+
+  <button id="pausebtn" aria-label="Pause"><svg><use href="#i-pause"/></svg></button>
+
+  <div id="pad">
+    <button id="flagbtn" class="act act-flag" aria-label="Flag"><svg><use href="#i-flag"/></svg><span>Flag</span></button>
+    <button id="digbtn" class="act act-dig" aria-label="Dig"><svg><use href="#i-dig"/></svg><span>Dig</span></button>
+    <button id="boostbtn" class="act act-boost" aria-label="Boost"><svg><use href="#i-bolt"/></svg><span>Boost</span></button>
+  </div>
 </div>
 
 <!-- ---------- Menu ---------- -->
-<div id="menu">
-  <div class="card">
-    <h1>Mineserpent<span>Local</span></h1>
-    <p class="tag">Grow by eating. Cut a snake off and it bursts — then you eat what is left.
-      Boosting burns your own length, and drops it as food behind you.
-      Beneath the grid hides a minefield: dig with <b>S</b> or flag with <b>F</b> at the cell your head is in — clear the board while you survive. Your first dig each run is always safe.</p>
+<div id="menu" class="overlay">
+  <div class="card menu-card">
+    <header class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="lg-snake" x1="0" x2="1"><stop offset="0" stop-color="#38d0ff"/><stop offset="1" stop-color="#7bffb0"/></linearGradient></defs>
+        <rect x="2" y="2" width="60" height="60" rx="16" fill="#0a1430" stroke="rgba(123,255,176,.35)" stroke-width="1.5"/>
+        <path d="M13 22h38M13 32h38M13 42h38M22 13v38M32 13v38M42 13v38" stroke="rgba(120,170,255,.14)" stroke-width="1.2"/>
+        <circle cx="47" cy="18" r="4.2" fill="#ff2b5e"/>
+        <path d="M11 47c11 0 10-17 21-17s10 17 21 17" fill="none" stroke="url(#lg-snake)" stroke-width="7" stroke-linecap="round"/>
+        <circle cx="51.5" cy="45.5" r="1.4" fill="#04121f"/>
+      </svg>
+      <div>
+        <h1>Mineserpent<span>Local</span></h1>
+        <p class="tag">Slither to grow. Dig to sweep. Never dig a mine.</p>
+      </div>
+    </header>
 
-    <label class="field">
-      <span>Name</span>
-      <input id="name" maxlength="14" placeholder="Slinky" autocomplete="off">
-    </label>
+    <div class="col-a">
+      <label class="field">
+        <span>Name</span>
+        <input id="name" maxlength="14" placeholder="Slinky" autocomplete="off" autocapitalize="words" spellcheck="false">
+      </label>
 
-    <div class="field">
-      <span>Skin</span>
-      <div id="skins"></div>
+      <div class="field">
+        <span>Skin <em id="skin-name">Ember</em></span>
+        <div id="skins"></div>
+      </div>
     </div>
 
-    <label class="field">
-      <span>Bots</span>
-      <select id="difficulty">
-        <option value="chill">Chill &mdash; forgiving, fewer snakes</option>
-        <option value="classic" selected>Classic &mdash; standard crowd</option>
-        <option value="ruthless">Ruthless &mdash; mean, fast, hungry</option>
-      </select>
+    <div class="col-b">
+      <div class="field">
+        <span>Bots <em id="diff-note">standard crowd</em></span>
+        <div class="seg" data-for="difficulty" role="radiogroup">
+          <button type="button" data-v="chill">Chill</button>
+          <button type="button" data-v="classic">Classic</button>
+          <button type="button" data-v="ruthless">Ruthless</button>
+        </div>
+        <select id="difficulty" class="sr" tabindex="-1" aria-hidden="true">
+          <option value="chill">Chill &mdash; forgiving, fewer snakes</option>
+          <option value="classic" selected>Classic &mdash; standard crowd</option>
+          <option value="ruthless">Ruthless &mdash; mean, fast, hungry</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <span>Graphics</span>
+        <div class="seg" data-for="fidelity" role="radiogroup">
+          <button type="button" data-v="high">High</button>
+          <button type="button" data-v="medium">Medium</button>
+          <button type="button" data-v="low">Low</button>
+        </div>
+        <select id="fidelity" class="sr" tabindex="-1" aria-hidden="true">
+          <option value="high" selected>High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+      </div>
+    </div>
+
+    <label class="switch">
+      <input type="checkbox" id="menu-music" checked>
+      <span class="track"></span>
+      <span class="txt">Music <i>Neon Drift</i><small>synthwave &middot; 92&nbsp;BPM</small></span>
     </label>
 
-    <label class="field">
-      <span>Graphics</span>
-      <select id="fidelity">
-        <option value="high" selected>High</option>
-        <option value="medium">Medium</option>
-        <option value="low">Low</option>
-      </select>
-    </label>
+    <details class="howto" id="howto">
+      <summary>How to play</summary>
+      <div class="body">
+        <p>Eat glowing pellets to grow. Touch another snake's body with your head and <b>you</b> burst &mdash;
+          cut one off and <b>it</b> does. Boosting burns your length and drops it behind you.</p>
+        <p>Under the grid hides a minefield. Dig a cell to reveal it, flag the ones you think are mines,
+          and clear the board while you survive. Your first dig each run is always safe.</p>
+        <ul class="keys touch-only">
+          <li><b>Drag</b> anywhere to steer</li>
+          <li><b>Boost</b> hold to speed up</li>
+          <li><b>Dig</b> / <b>Flag</b> the cell under your head</li>
+          <li><b>II</b> pause &amp; settings</li>
+        </ul>
+        <ul class="keys desk-only">
+          <li><b>Mouse</b> steer</li>
+          <li><b>Left click</b> dig a square &middot; <b>Right click</b> flag / unflag it</li>
+          <li><b>Space</b> / <b>middle click</b> boost</li>
+          <li><b>A &middot; D / &larr; &rarr;</b> steer (no mouse)</li>
+          <li><b>S</b> dig &middot; <b>F</b> flag &mdash; at the cell your head is on</li>
+          <li><b>P</b> pause &middot; <b>M</b> mute &middot; <b>G</b> graphics &middot; <b>Esc</b> menu</li>
+        </ul>
+      </div>
+    </details>
 
-    <button id="play">Play</button>
-    <label class="check"><input type="checkbox" id="menu-music" checked> Music &mdash; <i>Neon Drift</i> (synthwave, 92&nbsp;BPM)</label>
-    <ul class="keys">
-      <li><b>Mouse</b> steer</li>
-      <li><b>Left click</b> dig a square &middot; <b>Right click</b> flag / unflag it</li>
-      <li><b>Space</b> / <b>middle click</b> boost</li>
-      <li><b>A &middot; D / &larr; &rarr;</b> steer (no mouse)</li>
-      <li><b>S</b> dig &middot; <b>F</b> flag — at the cell your head is on</li>
-      <li><b>M</b> mute &middot; <b>Esc</b> menu</li>
-      <li><b>G</b> graphics quality (or click <b>Graphics</b> in the HUD)</li>
-    </ul>
+    <div class="play-dock">
+      <button id="play" class="primary"><svg><use href="#i-play"/></svg>Play</button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------- Pause ---------- -->
+<div id="pause" class="overlay hidden">
+  <div class="card sheet pause-card">
+    <p class="kicker">Paused</p>
+    <h2>Take a breath</h2>
+    <div class="toggles">
+      <button id="p-sound" class="tog"><svg><use href="#i-sound"/></svg><span>Sound</span><b>On</b></button>
+      <button id="p-music" class="tog"><svg><use href="#i-music"/></svg><span>Music</span><b>On</b></button>
+      <button id="p-gfx" class="tog"><svg><use href="#i-gfx"/></svg><span>Graphics</span><b>High</b></button>
+    </div>
+    <div class="btn-row">
+      <button id="resume" class="primary"><svg><use href="#i-play"/></svg>Resume</button>
+      <button id="p-quit" class="secondary">Quit</button>
+    </div>
   </div>
 </div>
 
 <!-- ---------- Death ---------- -->
-<div id="dead" class="hidden">
-  <div class="card">
+<div id="dead" class="overlay hidden">
+  <div class="card sheet dead-card">
+    <p class="kicker">Run over</p>
     <h2 id="dead-title">Eaten</h2>
     <p id="dead-by"></p>
     <div class="grid">
-      <div><span class="k">Length</span><b id="dead-length">0</b></div>
-      <div><span class="k">Kills</span><b id="dead-kills">0</b></div>
-      <div><span class="k">Rank</span><b id="dead-rank">-</b></div>
-      <div><span class="k">Survived</span><b id="dead-time">0s</b></div>
-      <div><span class="k">Swept</span><b id="dead-swept">0/0</b></div>
+      <div class="tile hero"><span class="k">Length</span><b id="dead-length">0</b></div>
+      <div class="tile"><span class="k">Kills</span><b id="dead-kills">0</b></div>
+      <div class="tile"><span class="k">Rank</span><b id="dead-rank">-</b></div>
+      <div class="tile"><span class="k">Time</span><b id="dead-time">0s</b></div>
+      <div class="tile"><span class="k">Swept</span><b id="dead-swept">0/0</b></div>
     </div>
-    <button id="again">Play again</button>
+    <div class="btn-row">
+      <button id="again" class="primary"><svg><use href="#i-play"/></svg>Play again</button>
+      <button id="dead-menu" class="secondary">Menu</button>
+    </div>
     <p class="small" id="dead-spec">Camera is following <span id="spec">the snake that got you</span> &mdash; watch how it plays.</p>
   </div>
 </div>

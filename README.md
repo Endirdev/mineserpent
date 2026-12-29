@@ -41,7 +41,7 @@ mineserpent/
   tools/bench-pass.mjs   per-pass breakdown across normal, worst, and mobile camera presets
   tools/bench-pacing.mjs frame pacing bench: what the rAF loop renders per frame at any refresh rate
   tools/pixel-diff.mjs   renders two painters on one pinned scene to verify pixel equivalence
-  tools/mobile-check.mjs phone/tablet layout, leaderboard, and default-fidelity check
+  tools/mobile-check.mjs phone/tablet touch HUD, multi-touch steering, pause, and default-fidelity check
   test/smoke.mjs    headless simulation + rule tests
   test/bench.mjs    seeded-PRNG simulation bench (match + stress scenarios)
 ```
@@ -57,8 +57,9 @@ mineserpent/
 | Right click | flag or unflag any grid square |
 | S / F | dig / flag the grid cell your head is on |
 | M | mute |
+| P | pause (sound, music and graphics toggles live on the pause sheet) |
 | Esc | back to the menu |
-| Touch | drag to steer, the **Boost**, **Dig** and **Flag** buttons appear on small screens |
+| Touch | drag anywhere to steer; the thumb pad bottom-right holds **Boost** (its ring is your fuel), **Dig** and **Flag**; **II** top-right pauses |
 
 Rules, same as the real thing:
 
