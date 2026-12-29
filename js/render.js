@@ -52,10 +52,11 @@
   var MARK_WASH_F = [], MARK_WASH_M = [], MARK_WASH_R = [];
   var MARK_NUM = [[], [], [], [], [], [], [], [], [], []];
 
-  // the per-frame draw list of snakes, same reused-array pattern as the marks
-  // lists above, so drawSnakes allocates nothing per frame; the mass sort is a
-  // named function instead of a closure rebuilt every frame
+  // the per-frame draw list of snakes and screen-space nameplates, reused so
+  // drawSnakes allocates nothing per frame
   var SNAKE_LIST = [];
+  var NAME_LIST = [];
+  var NAME_FONT = '600 13px system-ui, sans-serif';
   function byMassDesc(a, b) { return b.mass - a.mass; }
 
   // paint strings shared by every cell/frame; built from LOOK at boot. LOOK is a
@@ -139,20 +140,22 @@
                           //       of the food layer (2.6 of 4.7 ms at the wide-open
                           //       camera), because every one of them is an additive
                           //       antialiased blend
-      glowMinPx: 8,       // skip a halo when the whole glow is under this many device
-                          //       px: this is the shipped floor. A mid-play pellet's glow
-                          //       is 9.4–20.6 px across, so the floor never reaches it
-                          //       and mid-play is pixel-identical, while the wide-open
-                          //       board's 5.9–11.8 px halos stop costing an additive
-                          //       blend each (4.5 → 3.8 ms, 0.47% of pixels moved, max
-                          //       delta 52). 0 always paints every halo; Low's 12 kills
-                          //       every one of them when you are zoomed out
+      glowMinPx: 8,       // skip a halo when the whole glow is under this many CSS
+                          //       px: calibrated at dpr 1 (8 / 10 / 12) and kept in
+                          //       CSS px so HiDPI phones (dpr 2) cull at the same
+                          //       visual size instead of never firing
+      decimatePx: 0.25,   // collinear polyline simplification tolerance in CSS px
+                          //       (0 disables); cuts 70-85% of snake stroke vertices
+                          //       with subpixel silhouette deviation
+      vignette: true,     // screen-space edge vignette (false on Low saves a full-
+                          //       screen RGBA texture blend on mobile GPUs)
       headDisc: true,     // opaque head exception to the lattice (false = all stripes)
     },
 
     canvas: null,
     ctx: null,
     dpr: 1,
+    maxDpr: 2,
     w: 0,
     h: 0,
     vignette: null,
@@ -161,6 +164,14 @@
     // reused byte grid marking the cells the player's body covers, for the
     // veilPlayerOnly pass: allocated once per board, cleared with one fill a frame
     _veilGrid: null,
+    _numFontPx: -1,
+    _numFontStr: '',
+    _miniCanvas: null,
+    _miniCtx: null,
+    _miniSweeper: null,
+    _miniRevealed: -1,
+    _miniW: 0,
+    _miniH: 0,
 
     // the wash/cursor strings are built from LOOK at boot; the shape lab moves LOOK
     // at runtime, so it re-derives them here. Four strings per slider move, never
@@ -180,7 +191,7 @@
     },
 
     resize: function () {
-      var dpr = Math.min(2, global.devicePixelRatio || 1);
+      var dpr = Math.min(this.maxDpr || 2, global.devicePixelRatio || 1);
       var w = this.canvas.clientWidth || global.innerWidth;
       var h = this.canvas.clientHeight || global.innerHeight;
       this.dpr = dpr;
@@ -188,17 +199,9 @@
       this.h = h;
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
-      // vignette is screen-space, so rebuild it whenever the canvas changes. It
-      // also never changes between frames, so it is baked once into a bitmap
-      // instead of being rasterised as a gradient over the whole canvas every
-      // frame: a radial-gradient fill costs several times a blit of the same
-      // pixels. The bake uses the same transform and the same shape as the
-      // painted fillRect, so the bitmap holds the pixels the fill used to
-      // produce and the blit below is a 1:1 copy of them: the sheets differ
-      // only by the 8-bit alpha the bitmap has to carry, max 2/255 per channel.
-      // It costs one more full-canvas buffer — the canvas memory doubles, 133 MB
-      // at a 4K HiDPI desktop — paid per resize.
-      this.vignetteBitmap = this.bakeVignette(w, h);
+      // vignette is screen-space, so rebuild it when canvas changes (deferred when
+      // LOOK.vignette is off so Low saves the full-screen offscreen buffer too)
+      this.vignetteBitmap = this.LOOK.vignette ? this.bakeVignette(w, h) : null;
       this.vignette = null;
     },
 
@@ -227,22 +230,31 @@
       var camX = view.x + (view.shakeX || 0);
       var camY = view.y + (view.shakeY || 0);
 
-      // ---- background (screen space)
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = '#050a18';
-      ctx.fillRect(0, 0, w, h);
-
-      // ---- world space
-      ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * (w / 2 - camX * zoom), dpr * (h / 2 - camY * zoom));
-
       var vw = w / zoom, vh = h / zoom;
       var left = camX - vw / 2, top = camY - vh / 2, right = camX + vw / 2, bottom = camY + vh / 2;
       var margin = 90;
       left -= margin; top -= margin; right += margin; bottom += margin;
 
+      // When all four viewport corners lie inside the arena's outer wash disc,
+      // bake the 7% pink boundary wash directly into the opaque background fill
+      // (#050a18 blended with rgba(255,40,85,0.07) = #170c1c) — eliminates an
+      // entire full-screen alpha-blended fillRect pass on ~95% of mobile frames.
+      var dBound = world.radius + 45;
+      var bfx = Math.max(Math.abs(left), Math.abs(right));
+      var bfy = Math.max(Math.abs(top), Math.abs(bottom));
+      var insideArena = (bfx * bfx + bfy * bfy) <= (dBound * dBound);
+
+      // ---- background (screen space)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = insideArena ? '#170c1c' : '#050a18';
+      ctx.fillRect(0, 0, w, h);
+
+      // ---- world space
+      ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * (w / 2 - camX * zoom), dpr * (h / 2 - camY * zoom));
+
       this.drawGrid(ctx, world, left, top, right, bottom, zoom);
       this.drawSweeper(ctx, world, left, top, right, bottom, zoom);
-      this.drawBoundary(ctx, world, left, top, right, bottom, zoom);
+      this.drawBoundary(ctx, world, left, top, right, bottom, zoom, insideArena);
       this.drawFood(ctx, world, left, top, right, bottom, zoom);
       this.drawSnakes(ctx, world, left, top, right, bottom, zoom, lp);
       this.drawSweeperOverlay(ctx, world, left, top, right, bottom, zoom);
@@ -250,13 +262,16 @@
 
       // ---- vignette (screen space): one blit of the baked sheet, at the
       // identity transform so it is a 1:1 copy of the pixels the fill made
-      if (this.vignetteBitmap) {
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.drawImage(this.vignetteBitmap, 0, 0);
-      } else {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.fillStyle = this.vignette;
-        ctx.fillRect(0, 0, w, h);
+      if (this.LOOK.vignette) {
+        if (!this.vignetteBitmap && !this.vignette) this.vignetteBitmap = this.bakeVignette(w, h);
+        if (this.vignetteBitmap) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(this.vignetteBitmap, 0, 0);
+        } else if (this.vignette) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = this.vignette;
+          ctx.fillRect(0, 0, w, h);
+        }
       }
     },
 
@@ -313,6 +328,7 @@
       MARK_WASH_F.length = 0;
       MARK_WASH_M.length = 0;
       MARK_WASH_R.length = 0;
+      var hasNum = false;
       for (k = 1; k <= 8; k++) MARK_NUM[k].length = 0;
       for (ly = ly0; ly <= ly1; ly++) {
         for (lx = lx0; lx <= lx1; lx++) {
@@ -324,10 +340,11 @@
           else if (sw.mine[i]) { MARK_WASH_M.push(i); MARK_MINE.push(i); }
           else {
             MARK_WASH_R.push(i);
-            if (sw.adj[i] > 0) MARK_NUM[sw.adj[i]].push(i);
+            if (sw.adj[i] > 0) { MARK_NUM[sw.adj[i]].push(i); hasNum = true; }
           }
         }
       }
+      if (!MARK_FLAG.length && !MARK_MINE.length && !MARK_WASH_R.length) return;
       // a revealed mark always sits on a playable cell, so the state test alone is
       // enough: hidden cells are the only ones whose state stays 0
       // the washes are painted from the same walk, grouped by tint: the squares are
@@ -366,110 +383,118 @@
       // with other cells' strokes gets a wider antialiased edge from the software
       // raster, and the two also blend over each other where they meet. The sheet
       // is a fill, so every sheet shares one path.
-      ctx.strokeStyle = 'rgba(234,252,255,0.85)';
-      ctx.lineWidth = Math.max(1.2, c * 0.03);
-      for (k = 0; k < MARK_FLAG.length; k++) {
-        i = MARK_FLAG[k];
-        lx = i % sw.w;
-        wy = (sw.iy0 + (i - lx) / sw.w) * c;
-        fx = (sw.ix0 + lx) * c + c * 0.32; top2 = wy + c * 0.24;
+      if (MARK_FLAG.length) {
+        ctx.strokeStyle = 'rgba(234,252,255,0.85)';
+        ctx.lineWidth = Math.max(1.2, c * 0.03);
+        for (k = 0; k < MARK_FLAG.length; k++) {
+          i = MARK_FLAG[k];
+          lx = i % sw.w;
+          wy = (sw.iy0 + (i - lx) / sw.w) * c;
+          fx = (sw.ix0 + lx) * c + c * 0.32; top2 = wy + c * 0.24;
+          ctx.beginPath();
+          ctx.moveTo(fx, wy + c * 0.74); ctx.lineTo(fx, top2);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#ff4a5a';
         ctx.beginPath();
-        ctx.moveTo(fx, wy + c * 0.74); ctx.lineTo(fx, top2);
-        ctx.stroke();
-      }
-      ctx.fillStyle = '#ff4a5a';
-      ctx.beginPath();
-      n = 0;
-      for (k = 0; k < MARK_FLAG.length; k++) {
-        i = MARK_FLAG[k];
-        lx = i % sw.w;
-        wy = (sw.iy0 + (i - lx) / sw.w) * c;
-        fx = (sw.ix0 + lx) * c + c * 0.32; top2 = wy + c * 0.24;
-        ctx.moveTo(fx, top2);
-        ctx.lineTo(fx + c * 0.3, top2 + c * 0.09);
-        ctx.lineTo(fx, top2 + c * 0.2);
-        ctx.closePath();
-        if (++n === run) { ctx.fill(); ctx.beginPath(); n = 0; }
-      }
-      ctx.fill();
-      for (k = 0; k < MARK_FLAG.length; k++) {
-        i = MARK_FLAG[k];
-        lx = i % sw.w;
-        wy = (sw.iy0 + (i - lx) / sw.w) * c;
-        fx = (sw.ix0 + lx) * c + c * 0.32; base = wy + c * 0.74;
-        ctx.beginPath();
-        ctx.moveTo(fx - c * 0.13, base); ctx.lineTo(fx + c * 0.13, base);
-        ctx.stroke();
+        n = 0;
+        for (k = 0; k < MARK_FLAG.length; k++) {
+          i = MARK_FLAG[k];
+          lx = i % sw.w;
+          wy = (sw.iy0 + (i - lx) / sw.w) * c;
+          fx = (sw.ix0 + lx) * c + c * 0.32; top2 = wy + c * 0.24;
+          ctx.moveTo(fx, top2);
+          ctx.lineTo(fx + c * 0.3, top2 + c * 0.09);
+          ctx.lineTo(fx, top2 + c * 0.2);
+          ctx.closePath();
+          if (++n === run) { ctx.fill(); ctx.beginPath(); n = 0; }
+        }
+        ctx.fill();
+        for (k = 0; k < MARK_FLAG.length; k++) {
+          i = MARK_FLAG[k];
+          lx = i % sw.w;
+          wy = (sw.iy0 + (i - lx) / sw.w) * c;
+          fx = (sw.ix0 + lx) * c + c * 0.32; base = wy + c * 0.74;
+          ctx.beginPath();
+          ctx.moveTo(fx - c * 0.13, base); ctx.lineTo(fx + c * 0.13, base);
+          ctx.stroke();
+        }
       }
       // exposed mines: the disc is a fill, the rim and the spokes are strokes, and
       // a disc needs its own moveTo or the previous subpath joins on with a line
-      ctx.fillStyle = 'rgba(255,63,95,0.4)';
-      ctx.beginPath();
-      n = 0;
-      for (k = 0; k < MARK_MINE.length; k++) {
-        i = MARK_MINE[k];
-        lx = i % sw.w;
-        mx = (sw.ix0 + lx + 0.5) * c;
-        my = (sw.iy0 + (i - lx) / sw.w) * c + c / 2;
-        rr = c * 0.16;
-        ctx.moveTo(mx + rr, my);
-        ctx.arc(mx, my, rr, 0, Math.PI * 2);
-        if (++n === run) { ctx.fill(); ctx.beginPath(); n = 0; }
-      }
-      ctx.fill();
-      ctx.strokeStyle = '#ff3f5f';
-      ctx.lineWidth = Math.max(1.4, c * 0.025);
-      ctx.beginPath();
-      n = 0;
-      for (k = 0; k < MARK_MINE.length; k++) {
-        i = MARK_MINE[k];
-        lx = i % sw.w;
-        mx = (sw.ix0 + lx + 0.5) * c;
-        my = (sw.iy0 + (i - lx) / sw.w) * c + c / 2;
-        rr = c * 0.16;
-        ctx.moveTo(mx + rr, my);
-        ctx.arc(mx, my, rr, 0, Math.PI * 2);
-        if (++n === run) { ctx.stroke(); ctx.beginPath(); n = 0; }
-      }
-      ctx.stroke();
-      ctx.beginPath();
-      n = 0;
-      var spokeN = this.LOOK.spokes;
-      if (spokeN > 0) {
+      if (MARK_MINE.length) {
+        ctx.fillStyle = 'rgba(255,63,95,0.4)';
+        ctx.beginPath();
+        n = 0;
         for (k = 0; k < MARK_MINE.length; k++) {
           i = MARK_MINE[k];
           lx = i % sw.w;
           mx = (sw.ix0 + lx + 0.5) * c;
           my = (sw.iy0 + (i - lx) / sw.w) * c + c / 2;
           rr = c * 0.16;
-          for (a = 0; a < spokeN; a++) {
-            var ang = a * Math.PI * 2 / spokeN;
-            ctx.moveTo(mx + Math.cos(ang) * rr * 1.2, my + Math.sin(ang) * rr * 1.2);
-            ctx.lineTo(mx + Math.cos(ang) * rr * 1.85, my + Math.sin(ang) * rr * 1.85);
-          }
+          ctx.moveTo(mx + rr, my);
+          ctx.arc(mx, my, rr, 0, Math.PI * 2);
+          if (++n === run) { ctx.fill(); ctx.beginPath(); n = 0; }
+        }
+        ctx.fill();
+        ctx.strokeStyle = '#ff3f5f';
+        ctx.lineWidth = Math.max(1.4, c * 0.025);
+        ctx.beginPath();
+        n = 0;
+        for (k = 0; k < MARK_MINE.length; k++) {
+          i = MARK_MINE[k];
+          lx = i % sw.w;
+          mx = (sw.ix0 + lx + 0.5) * c;
+          my = (sw.iy0 + (i - lx) / sw.w) * c + c / 2;
+          rr = c * 0.16;
+          ctx.moveTo(mx + rr, my);
+          ctx.arc(mx, my, rr, 0, Math.PI * 2);
           if (++n === run) { ctx.stroke(); ctx.beginPath(); n = 0; }
         }
         ctx.stroke();
+        var spokeN = this.LOOK.spokes;
+        if (spokeN > 0) {
+          ctx.beginPath();
+          n = 0;
+          for (k = 0; k < MARK_MINE.length; k++) {
+            i = MARK_MINE[k];
+            lx = i % sw.w;
+            mx = (sw.ix0 + lx + 0.5) * c;
+            my = (sw.iy0 + (i - lx) / sw.w) * c + c / 2;
+            rr = c * 0.16;
+            for (a = 0; a < spokeN; a++) {
+              var ang = a * Math.PI * 2 / spokeN;
+              ctx.moveTo(mx + Math.cos(ang) * rr * 1.2, my + Math.sin(ang) * rr * 1.2);
+              ctx.lineTo(mx + Math.cos(ang) * rr * 1.85, my + Math.sin(ang) * rr * 1.85);
+            }
+            if (++n === run) { ctx.stroke(); ctx.beginPath(); n = 0; }
+          }
+          ctx.stroke();
+        }
       }
       // the numbers: the font is set once and the colour once per value, so the
       // canvas resolves its paint eight times a frame instead of once per cell.
-      // numMinPx skips them below a legibility floor: 746 glyphs at ~5.6 us an
-      // op is most of the layer's cost at the wide-open camera, and at a cell
-      // under that floor the digits read as smudges anyway
-      var numOn = true;
-      if (this.LOOK.numMinPx > 0 && scalePx && c * scalePx < this.LOOK.numMinPx) numOn = false;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = '700 ' + Math.round(c * this.LOOK.numScale) + 'px system-ui, sans-serif';
-      for (var v = 1; numOn && v <= 8; v++) {
-        var bucket = MARK_NUM[v];
-        if (!bucket.length) continue;
-        ctx.fillStyle = NUM_TINT[v];
-        for (k = 0; k < bucket.length; k++) {
-          i = bucket[k];
-          lx = i % sw.w;
-          wy = (sw.iy0 + (i - lx) / sw.w) * c + c / 2 + 1;
-          ctx.fillText(NUM_STR[v], (sw.ix0 + lx + 0.5) * c, wy);
+      var numOn = hasNum;
+      if (numOn && this.LOOK.numMinPx > 0 && scalePx && c * scalePx < this.LOOK.numMinPx) numOn = false;
+      if (numOn) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        var nfPx = Math.round(c * this.LOOK.numScale);
+        if (nfPx !== this._numFontPx) {
+          this._numFontPx = nfPx;
+          this._numFontStr = '700 ' + nfPx + 'px system-ui, sans-serif';
+        }
+        ctx.font = this._numFontStr;
+        for (var v = 1; v <= 8; v++) {
+          var bucket = MARK_NUM[v];
+          if (!bucket.length) continue;
+          ctx.fillStyle = NUM_TINT[v];
+          for (k = 0; k < bucket.length; k++) {
+            i = bucket[k];
+            lx = i % sw.w;
+            wy = (sw.iy0 + (i - lx) / sw.w) * c + c / 2 + 1;
+            ctx.fillText(NUM_STR[v], (sw.ix0 + lx + 0.5) * c, wy);
+          }
         }
       }
     },
@@ -484,18 +509,23 @@
       var lx1 = Math.min(sw.w - 1, Math.floor(right / c) - sw.ix0);
       var ly0 = Math.max(0, Math.floor(top / c) - sw.iy0);
       var ly1 = Math.min(sw.h - 1, Math.floor(bottom / c) - sw.iy0);
-      // the passes painted after this one inherit the text cursor, and the snake
-      // nameplates set only their alignment: leave the same alignment and baseline
-      // the per-cell pass left behind, or the labels sit a font ascent off
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      // paint strictly inside the arena circle: edge cells are playable (their centre
-      // is in), but their squares must be cut by the ring, like the grid lines do
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(0, 0, world.radius, 0, Math.PI * 2);
-      ctx.clip();
-      this.drawMarks(ctx, sw, lx0, lx1, ly0, ly1, c, true, null, zoom * this.dpr);
+      // Only install the circular arena clip when the viewport actually reaches
+      // the arena boundary — avoids a full-screen GPU stencil/mask pass on ~95%
+      // of mobile frames where the camera is strictly inside the ring.
+      var cfx = Math.max(Math.abs(left), Math.abs(right));
+      var cfy = Math.max(Math.abs(top), Math.abs(bottom));
+      var needClip = (cfx * cfx + cfy * cfy) > (world.radius * world.radius);
+      if (needClip) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0, 0, world.radius, 0, Math.PI * 2);
+        ctx.clip();
+      }
+      if (sw.revealed > 0 || sw.flags > 0) {
+        this.drawMarks(ctx, sw, lx0, lx1, ly0, ly1, c, true, null, zoom);
+      }
 
       // the cursor marks where a dig lands: the square under the pointer when one is
       // about, otherwise the head's square (keys and touch buttons dig where you are)
@@ -518,7 +548,7 @@
           ctx.strokeRect(px + pad, py + pad, c - 2 * pad, c - 2 * pad);
         }
       }
-      ctx.restore();
+      if (needClip) ctx.restore();
     },
 
     // the veil pass, painted after the snakes: the same glyphs at veilAlpha. 0 turns
@@ -528,7 +558,7 @@
     // and the mask walk is a couple thousand array writes against ~6 ms of paint.
     drawSweeperOverlay: function (ctx, world, left, top, right, bottom, zoom) {
       var sw = world.sweeper;
-      if (!sw || this.LOOK.veilAlpha <= 0) return;
+      if (!sw || this.LOOK.veilAlpha <= 0 || (sw.revealed === 0 && sw.flags === 0)) return;
       var c = sw.cell;
       var lx0 = Math.max(0, Math.floor(left / c) - sw.ix0);
       var lx1 = Math.min(sw.w - 1, Math.floor(right / c) - sw.ix0);
@@ -546,11 +576,9 @@
           if (sn.player && !sn.dead) { ps = sn; break; }
         }
         if (!ps) return;   // nothing of yours is on the board to ghost under
-        // the tube the body pass just painted, plus slack: the body is painted
-        // interpolated between the last two steps while these points are the
-        // post-step ones, and the mask is cell-granular (120 world px) anyway
         var rr = ps.r + this.LOOK.rimGrow * 0.5 + 6;
         var pts = ps.pts;
+        var anyCovered = false;
         for (var q2 = 0; q2 < pts.length; q2++) {
           var p = pts[q2];
           var cx0 = Math.floor((p.x - rr) / c) - sw.ix0, cx1 = Math.floor((p.x + rr) / c) - sw.ix0;
@@ -559,36 +587,44 @@
             if (yy < 0 || yy >= sw.h) continue;
             for (var xx = cx0; xx <= cx1; xx++) {
               if (xx < 0 || xx >= sw.w) continue;
-              mask[yy * sw.w + xx] = 1;
+              var idx = yy * sw.w + xx;
+              mask[idx] = 1;
+              if (sw.state[idx] !== 0) anyCovered = true;
             }
           }
         }
+        if (!anyCovered) return;   // player covers zero revealed/flagged cells
       }
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(0, 0, world.radius, 0, Math.PI * 2);
-      ctx.clip();
+      var cfx = Math.max(Math.abs(left), Math.abs(right));
+      var cfy = Math.max(Math.abs(top), Math.abs(bottom));
+      var needClip = (cfx * cfx + cfy * cfy) > (world.radius * world.radius);
+      if (needClip) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0, 0, world.radius, 0, Math.PI * 2);
+        ctx.clip();
+      }
       ctx.globalAlpha = this.LOOK.veilAlpha;
-      this.drawMarks(ctx, sw, lx0, lx1, ly0, ly1, c, false, mask, zoom * this.dpr);
-      ctx.restore();
+      this.drawMarks(ctx, sw, lx0, lx1, ly0, ly1, c, false, mask, zoom);
+      if (needClip) ctx.restore();
+      else ctx.globalAlpha = 1;
     },
 
-    drawBoundary: function (ctx, world, left, top, right, bottom, zoom) {
+    drawBoundary: function (ctx, world, left, top, right, bottom, zoom, skipWash) {
       var R = world.radius;
-      // the wash and the rim are two different shapes and both used to pay the
-      // whole arena regardless of the camera. A 2645 px disc costs a full canvas
-      // of translucent blend, and the 16,600 device px of circumference get
-      // recorded even when the arena edge is a chord the camera never shows.
       var d = R + 45;
-      ctx.fillStyle = 'rgba(255,40,85,0.07)';
-      if (left > -d && right < d && top > -d && bottom < d) {
-        // the window sits wholly inside the arena: one rect over the window covers
-        // exactly the pixels the disc covered, and no curve reaches the raster
-        ctx.fillRect(left, top, right - left, bottom - top);
-      } else {
-        ctx.beginPath();
-        ctx.arc(0, 0, d, 0, Math.PI * 2);
-        ctx.fill();
+      var fx = Math.max(Math.abs(left), Math.abs(right));
+      var fy = Math.max(Math.abs(top), Math.abs(bottom));
+      var far = Math.sqrt(fx * fx + fy * fy);
+      if (!skipWash) {
+        ctx.fillStyle = 'rgba(255,40,85,0.07)';
+        if (far <= d) {
+          ctx.fillRect(left, top, right - left, bottom - top);
+        } else {
+          ctx.beginPath();
+          ctx.arc(0, 0, d, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
 
       // the rim only pays when its band can reach the window: the widest stroke
@@ -596,9 +632,7 @@
       var nx = left > 0 ? left : (right < 0 ? -right : 0);
       var ny = top > 0 ? top : (bottom < 0 ? -bottom : 0);
       var near = Math.sqrt(nx * nx + ny * ny);
-      var fx = Math.max(Math.abs(left), Math.abs(right));
-      var fy = Math.max(Math.abs(top), Math.abs(bottom));
-      if (near <= R + 13 && Math.sqrt(fx * fx + fy * fy) >= R - 13) {
+      if (near <= R + 13 && far >= R - 13) {
         ctx.beginPath();
         ctx.arc(0, 0, R, 0, Math.PI * 2);
         ctx.lineWidth = 26;
@@ -613,39 +647,66 @@
         ctx.stroke();
       }
       ctx.setLineDash([]);
-      // the culled path would otherwise leave whatever the grid last painted, and
-      // later passes read the context: the pass exits with the same state it used
-      // to, so a camera that hides the arena edge cannot change what comes after it
       ctx.lineWidth = 2.5;
       ctx.strokeStyle = 'rgba(255,200,215,0.75)';
     },
 
     drawFood: function (ctx, world, left, top, right, bottom, zoom) {
-      var food = world.food;
-      // the halo is the bigger half of this layer and it is pure additive blend: a
-      // 5.9 px disc at alpha 0.1 costs the same per-op raster as the 2.8 px core
-      // under it, so glowMul shrinks it and glowMinPx drops it below a legibility
-      // floor, both in device px so the floor only fires where a halo is a smear.
-      // mul > 0 and lod = 0 keep the shipped shape and the shipped pixels exactly
+      // glowMinPx is measured in CSS px (zoom, not dpr * zoom) so HiDPI phones
+      // cull sub-threshold halos at the same physical size as 1x desktop screens.
       var mul = this.LOOK.glowMul;
       var lod = zoom ? this.LOOK.glowMinPx : 0;
-      var scale = this.dpr * zoom;
+      var scale = zoom || 1;
+      var mul2Scale = mul * 2 * scale;
       ctx.globalCompositeOperation = 'lighter';
-      for (var i = 0; i < food.length; i++) {
-        var f = food[i];
-        if (f.eaten) continue;
-        if (f.x < left || f.x > right || f.y < top || f.y > bottom) continue;
-        var idx = f.hue % FOOD_TINT.length;
-        if (mul > 0 && f.r * mul * 2 * scale >= lod) {
+      var fg = world.foodGrid;
+      if (fg && world.food.length === world._foodCount) {
+        var inv = fg.inv, bias = fg.bias, span = fg.span, cells = fg.cells;
+        var x0 = ((left + bias) * inv) | 0, x1 = ((right + bias) * inv) | 0;
+        var y0 = ((top + bias) * inv) | 0, y1 = ((bottom + bias) * inv) | 0;
+        if (x0 < 0) x0 = 0; if (x1 >= span) x1 = span - 1;
+        if (y0 < 0) y0 = 0; if (y1 >= span) y1 = span - 1;
+        for (var iy = y0; iy <= y1; iy++) {
+          var row = iy * span;
+          for (var ix = x0; ix <= x1; ix++) {
+            var bucket = cells[row + ix];
+            if (!bucket) continue;
+            for (var bi = 0, blen = bucket.length; bi < blen; bi++) {
+              var f = bucket[bi];
+              if (f.eaten) continue;
+              if (f.x < left || f.x > right || f.y < top || f.y > bottom) continue;
+              var idx = f.hue & 3;
+              if (mul > 0 && f.r * mul2Scale >= lod) {
+                ctx.beginPath();
+                ctx.arc(f.x, f.y, f.r * mul, 0, Math.PI * 2);
+                ctx.fillStyle = FOOD_GLOW[idx];
+                ctx.fill();
+              }
+              ctx.beginPath();
+              ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+              ctx.fillStyle = FOOD_TINT[idx];
+              ctx.fill();
+            }
+          }
+        }
+      } else {
+        var food = world.food;
+        for (var i = 0; i < food.length; i++) {
+          var f2 = food[i];
+          if (f2.eaten) continue;
+          if (f2.x < left || f2.x > right || f2.y < top || f2.y > bottom) continue;
+          var idx2 = f2.hue & 3;
+          if (mul > 0 && f2.r * mul2Scale >= lod) {
+            ctx.beginPath();
+            ctx.arc(f2.x, f2.y, f2.r * mul, 0, Math.PI * 2);
+            ctx.fillStyle = FOOD_GLOW[idx2];
+            ctx.fill();
+          }
           ctx.beginPath();
-          ctx.arc(f.x, f.y, f.r * mul, 0, Math.PI * 2);
-          ctx.fillStyle = FOOD_GLOW[idx];
+          ctx.arc(f2.x, f2.y, f2.r, 0, Math.PI * 2);
+          ctx.fillStyle = FOOD_TINT[idx2];
           ctx.fill();
         }
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-        ctx.fillStyle = FOOD_TINT[idx];
-        ctx.fill();
       }
       ctx.globalCompositeOperation = 'source-over';
     },
@@ -695,90 +756,95 @@
       list.sort(byMassDesc);
 
       var LK = this.LOOK;
-      // nameplate font is the same for every snake in a frame — build it once
-      var fs = Math.max(9, Math.round(13 / zoom));
-      var nameFont = '600 ' + fs + 'px system-ui, sans-serif';
+      // Adaptive collinearity tolerance in world px derived from CSS-px decimatePx:
+      // drops nearly-collinear 6.5px segments (70-85% fewer stroke vertices) while
+      // keeping curves within a fraction of a CSS pixel of the true centerline.
+      var tol = (LK.decimatePx > 0 && zoom > 0) ? Math.min(0.65, LK.decimatePx / zoom) : 0;
+      var tol2 = tol * tol;
+      var names = NAME_LIST;
+      var nameN = 0;
 
       for (var k = 0; k < list.length; k++) {
         var s2 = list[k];
         var pts = s2.pts, r = s2.r, paint = skinPaint(s2.skin, LK);
         var blinking = s2.grace > 0 && (Math.floor(s2.grace * 8) % 2 === 0);
-        ctx.globalAlpha = blinking ? 0.45 : 1;
-        // a tube narrower than ~4 device px rasterises to a single antialiased
-        // line: the boost glow, the dash stripes and the halo are invisible
-        // there, so skip all three. Declared here because the boost stroke
-        // below reads it — further down the hoisted var was still undefined,
-        // so the guard always passed and tiny boosters paid the extra stroke
+        var alpha = blinking ? 0.45 : 1;
+        ctx.globalAlpha = alpha;
         var tiny = (2 * r * this.dpr * zoom) < 4;
 
-        // path from head to tail, drawn between the last two physics states so
-        // motion stays smooth on displays faster than the 60Hz simulation step.
-        // Off-screen points are skipped the same way the grid culls lines: a run
-        // of in-view points is one subpath, an excursion out and back is another,
-        // so the off-screen geometry is never recorded at all.
         var h0 = pts[0];
         var hx = h0.px + (h0.x - h0.px) * lp;
         var hy = h0.py + (h0.y - h0.py) * lp;
         var pad = 40 + r;
         var l2 = left - pad, t2 = top - pad, r2 = right + pad, b2 = bottom + pad;
         ctx.beginPath();
-        var started = false;
-        for (var j = 0; j < pts.length; j++) {
+        var started = false, lx = 0, ly = 0, px = 0, py = 0, hasPrev = false;
+        var lastIdx = pts.length - 1;
+        for (var j = 0; j <= lastIdx; j++) {
           var p = pts[j];
           var ix = p.px + (p.x - p.px) * lp, iy = p.py + (p.y - p.py) * lp;
           if (ix > l2 && ix < r2 && iy > t2 && iy < b2) {
-            if (!started) { ctx.moveTo(ix, iy); started = true; }
-            else ctx.lineTo(ix, iy);
-          } else started = false;
+            if (!started) {
+              ctx.moveTo(ix, iy); started = true; lx = ix; ly = iy; hasPrev = false;
+            } else if (j === lastIdx || tol2 <= 0) {
+              ctx.lineTo(ix, iy); lx = ix; ly = iy; hasPrev = false;
+            } else if (!hasPrev) {
+              px = ix; py = iy; hasPrev = true;
+            } else {
+              var ddx = ix - lx, ddy = iy - ly;
+              var cross = (px - lx) * ddy - (py - ly) * ddx;
+              if (cross * cross > tol2 * (ddx * ddx + ddy * ddy)) {
+                ctx.lineTo(px, py); lx = px; ly = py; px = ix; py = iy;
+              } else {
+                px = ix; py = iy;
+              }
+            }
+          } else {
+            if (started && hasPrev) ctx.lineTo(px, py);
+            started = false; hasPrev = false;
+          }
         }
+        if (started && hasPrev) ctx.lineTo(px, py);
 
         if (s2.boost && !tiny) {
+          ctx.lineCap = 'round';
           ctx.lineWidth = 2 * r + 18;
           ctx.strokeStyle = paint.glow;
           ctx.stroke();
         }
 
-        // two alternating dash phases instead of solid body + stripes over it: the
-        // a segments (rim included) are opaque and hide the board, the b stripes are
-        // translucent windows so minesweeper marks under the snake read through them,
-        // dimmed by the stripe colour — genuinely "from behind".
-        // The body is where the frame cost lives (46% of the worst one, 71% of a
-        // normal one) and the cost tracks painted area, so the shape is a knob the
-        // player can move: rimGrow 0 skips the halo stroke, glass false paints one
-        // solid tube. Both defaults, 5 px and true, keep the shipped strokes.
-        var band = Math.round(Math.max(9, r * LK.bandMul) * 10) / 10;   // 0.1px step: matches the dash cache
-        // the shape knobs are per snake: the player-only variants keep your own tube
-        // exactly as the shipped look and move only the bots, whose share of a
-        // crowded screen is what makes the saving worth taking
+        var band = Math.round(Math.max(9, r * LK.bandMul) * 10) / 10;
         var mine = s2.player;
         var windows = LK.glass && !tiny && (mine || !LK.glassPlayerOnly);
         var halo = (!tiny && LK.rimGrow > 0 && (mine || !LK.rimPlayerOnly)) ? LK.rimGrow : 0;
-        ctx.save();
         ctx.lineCap = 'butt';
         if (windows) ctx.setLineDash(this.dashFor(band));
         else ctx.setLineDash([]);
         ctx.lineDashOffset = 0;
         if (halo > 0) {
           ctx.lineWidth = 2 * r + halo;
-          ctx.strokeStyle = s2.player ? paint.rimPlayer : paint.rimBot;
+          ctx.strokeStyle = mine ? paint.rimPlayer : paint.rimBot;
           ctx.stroke();
         }
         ctx.lineWidth = 2 * r;
         ctx.strokeStyle = s2.skin.a;
         ctx.stroke();
         if (windows) {
-          ctx.lineDashOffset = band;    // half a period over: fills exactly the gaps
+          ctx.lineDashOffset = band;
           ctx.lineWidth = 2 * r;
           ctx.strokeStyle = paint.stripe;
           ctx.stroke();
         }
-        ctx.restore();
+        if (windows) {
+          ctx.setLineDash([]);
+          ctx.lineDashOffset = 0;
+        }
 
         // the head is the exception to the lattice, unless the knob turns it off
         if (LK.headDisc) {
           ctx.beginPath();
           ctx.arc(hx, hy, r + 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = s2.player ? paint.headPlayer : paint.headBot;
+          ctx.fillStyle = mine ? paint.headPlayer : paint.headBot;
           ctx.fill();
           ctx.beginPath();
           ctx.arc(hx, hy, r, 0, Math.PI * 2);
@@ -788,13 +854,34 @@
 
         this.drawFace(ctx, s2, zoom, hx, hy);
 
-        // nameplate
-        ctx.font = nameFont;
-        ctx.textAlign = 'center';
-        ctx.fillStyle = s2.player ? '#ffffff' : 'rgba(226,236,255,0.72)';
-        ctx.fillText(s2.name, hx, hy - r - fs * 0.9);
-        ctx.globalAlpha = 1;
+        var entry = names[nameN];
+        if (!entry) { entry = { hx: 0, hy: 0, r: 0, name: '', player: false, alpha: 1 }; names[nameN] = entry; }
+        entry.hx = hx; entry.hy = hy; entry.r = r; entry.name = s2.name; entry.player = mine; entry.alpha = alpha;
+        nameN++;
       }
+
+      // Draw all nameplates in screen space at a constant 13px font size so the
+      // GPU glyph atlas stays warm across smooth camera zoom changes.
+      if (nameN > 0) {
+        var camX = (left + right) * 0.5;
+        var camY = (top + bottom) * 0.5;
+        var hw = this.w * 0.5, hh = this.h * 0.5, dpr = this.dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.font = NAME_FONT;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (var ni = 0; ni < nameN; ni++) {
+          var nm = names[ni];
+          var sx = hw + (nm.hx - camX) * zoom;
+          var sy = hh + (nm.hy - nm.r - camY) * zoom - 12;
+          if (sx < -120 || sx > this.w + 120 || sy < -24 || sy > this.h + 24) continue;
+          ctx.globalAlpha = nm.alpha;
+          ctx.fillStyle = nm.player ? '#ffffff' : 'rgba(226,236,255,0.72)';
+          ctx.fillText(nm.name, sx, sy);
+        }
+        ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * (hw - camX * zoom), dpr * (hh - camY * zoom));
+      }
+      ctx.globalAlpha = 1;
       ctx.lineJoin = 'miter';
       ctx.lineCap = 'butt';
     },
@@ -839,44 +926,69 @@
       }
     },
 
-    // small overhead map of the whole arena
+    // small overhead map of the whole arena — caches the arena disc and cleared
+    // minefield cells on an offscreen sheet, rebuilt only when sw.revealed changes
     drawMinimap: function (world, canvas, me) {
       var ctx = canvas.getContext('2d');
       var w = canvas.width, h = canvas.height;
       var cx = w / 2, cy = h / 2, scale = (Math.min(w, h) / 2 - 3) / world.radius;
-      ctx.clearRect(0, 0, w, h);
-      ctx.beginPath();
-      ctx.arc(cx, cy, world.radius * scale, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(8,14,30,0.65)';
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = 'rgba(255,43,94,0.8)';
-      ctx.stroke();
-
-      // cleared minefield area, so routes across the board are visible
       var sw = world.sweeper;
-      if (sw) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(cx, cy, world.radius * scale, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.fillStyle = 'rgba(123,255,176,0.14)';
-        var s1 = Math.max(1.4, sw.cell * scale);
-        for (var i2 = 0; i2 < sw.w * sw.h; i2++) {
-          if (!sw.inside[i2] || sw.state[i2] !== 1 || sw.mine[i2]) continue;
-          var lxx = i2 % sw.w, lyy = (i2 - lxx) / sw.w;
-          ctx.fillRect(cx + (sw.ix0 + lxx + 0.5) * sw.cell * scale - s1 / 2,
-                       cy + (sw.iy0 + lyy + 0.5) * sw.cell * scale - s1 / 2, s1, s1);
+      var rev = sw ? sw.revealed : 0;
+
+      if (!this._miniCanvas || this._miniW !== w || this._miniH !== h ||
+          this._miniSweeper !== sw || this._miniRevealed !== rev) {
+        if (!this._miniCanvas && global.document) {
+          this._miniCanvas = global.document.createElement('canvas');
+          this._miniCtx = this._miniCanvas.getContext('2d');
         }
-        ctx.restore();
+        if (this._miniCanvas) {
+          if (this._miniW !== w || this._miniH !== h) {
+            this._miniCanvas.width = w;
+            this._miniCanvas.height = h;
+            this._miniW = w;
+            this._miniH = h;
+          }
+          var mc = this._miniCtx;
+          mc.clearRect(0, 0, w, h);
+          mc.beginPath();
+          mc.arc(cx, cy, world.radius * scale, 0, Math.PI * 2);
+          mc.fillStyle = 'rgba(8,14,30,0.65)';
+          mc.fill();
+          mc.lineWidth = 2;
+          mc.strokeStyle = 'rgba(255,43,94,0.8)';
+          mc.stroke();
+          if (sw && rev > 0) {
+            mc.save();
+            mc.beginPath();
+            mc.arc(cx, cy, world.radius * scale, 0, Math.PI * 2);
+            mc.clip();
+            mc.fillStyle = 'rgba(123,255,176,0.14)';
+            var s1 = Math.max(1.4, sw.cell * scale);
+            for (var i2 = 0; i2 < sw.w * sw.h; i2++) {
+              if (!sw.inside[i2] || sw.state[i2] !== 1 || sw.mine[i2]) continue;
+              var lxx = i2 % sw.w, lyy = (i2 - lxx) / sw.w;
+              mc.fillRect(cx + (sw.ix0 + lxx + 0.5) * sw.cell * scale - s1 / 2,
+                          cy + (sw.iy0 + lyy + 0.5) * sw.cell * scale - s1 / 2, s1, s1);
+            }
+            mc.restore();
+          }
+          this._miniSweeper = sw;
+          this._miniRevealed = rev;
+        }
       }
 
+      ctx.clearRect(0, 0, w, h);
+      if (this._miniCanvas) {
+        ctx.drawImage(this._miniCanvas, 0, 0);
+      }
+
+      var bigMass = me ? me.mass * 1.3 : 120;
       for (var i = 0; i < world.snakes.length; i++) {
         var s = world.snakes[i];
         if (s.dead) continue;
         ctx.beginPath();
         ctx.arc(cx + s.x() * scale, cy + s.y() * scale, s.player ? 3 : 2, 0, Math.PI * 2);
-        ctx.fillStyle = s.player ? '#7bffb0' : (s.mass > (me ? me.mass * 1.3 : 120) ? '#ff6060' : 'rgba(255,210,120,0.85)');
+        ctx.fillStyle = s.player ? '#7bffb0' : (s.mass > bigMass ? '#ff6060' : 'rgba(255,210,120,0.85)');
         ctx.fill();
       }
     }

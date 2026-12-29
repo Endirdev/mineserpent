@@ -124,9 +124,10 @@
     var y0 = ((y - r + bias) * inv) | 0, y1 = ((y + r + bias) * inv) | 0;
     if (x0 < 0) x0 = 0; if (x1 >= span) x1 = span - 1;
     if (y0 < 0) y0 = 0; if (y1 >= span) y1 = span - 1;
-    for (var ix = x0; ix <= x1; ix++) {
-      for (var iy = y0; iy <= y1; iy++) {
-        var bucket = cells[iy * span + ix];
+    for (var iy = y0; iy <= y1; iy++) {
+      var row = iy * span;
+      for (var ix = x0; ix <= x1; ix++) {
+        var bucket = cells[row + ix];
         if (!bucket) continue;
         for (var i = 0; i < bucket.length; i++) fn(bucket[i]);
       }
@@ -223,12 +224,32 @@
     this.foodGrid = new Grid(140, CFG.world.radius);
     this.segGrid = new Grid(110, CFG.world.radius);
     this.segPool = [];
+    this._segPoolPrev = 0;
+    this._foodCount = 0;
+    this._doomed = [];
+    this._alive = [];
     this.player = null;
     this.time = 0;
 
     for (var i = 0; i < CFG.food.target; i++) this.spawnFood();
     for (var b = 0; b < this.diffCfg.bots; b++) this.spawnSnake({});
   }
+
+  World.prototype.rebuildFoodGrid = function () {
+    var fg = this.foodGrid, cells = fg.cells, live = fg.live;
+    fg.clear();
+    var food = this.food;
+    for (var i = 0; i < food.length; i++) {
+      var f = food[i];
+      var ci = fg.index(f.x, f.y);
+      var b = cells[ci];
+      if (!b) { b = []; cells[ci] = b; live.push(b); }
+      f._ci = ci;
+      f._bi = b.length;
+      b.push(f);
+    }
+    this._foodCount = food.length;
+  };
 
   World.prototype.spawnFood = function (x, y, value, radius) {
     var f;
@@ -239,8 +260,14 @@
       value = rand(CFG.food.minValue, CFG.food.maxValue);
       radius = CFG.food.minR + (value - CFG.food.minValue) / (CFG.food.maxValue - CFG.food.minValue) * (CFG.food.maxR - CFG.food.minR);
     }
-    f = { x: x, y: y, v: value, r: radius, hue: randInt(0, 3) };
+    var fg = this.foodGrid;
+    var ci = fg.index(x, y);
+    var b = fg.cells[ci];
+    if (!b) { b = []; fg.cells[ci] = b; fg.live.push(b); }
+    f = { x: x, y: y, v: value, r: radius, hue: randInt(0, 3), _ci: ci, _bi: b.length };
+    b.push(f);
     this.food.push(f);
+    this._foodCount++;
     return f;
   };
 
@@ -285,6 +312,25 @@
   // steerBot never returns mid-build and holds no reference past the call.
   var _threatPool = [];
   var _bitePool = [];
+  // Precomputed candidate heading offsets in center-out order (0, +1, -1, ...).
+  // Evaluating straight-ahead first primes bestScore high so the danger upper-bound
+  // prune rejects blocked headings early, and rotating by (cos(angle), sin(angle))
+  // replaces 34 trig calls per decision with 2.
+  var _HEADING_OFF = [], _HEADING_COS = [], _HEADING_SIN = [], _HEADING_PEN = [];
+  (function () {
+    var N = CFG.bot.headings, span = 2.5, mid = (N - 1) / 2, step = span / (N - 1);
+    var order = [mid];
+    for (var d = 1; d <= mid; d++) { order.push(mid + d); order.push(mid - d); }
+    for (var i = 0; i < order.length; i++) {
+      var off = (order[i] - mid) * step;
+      _HEADING_OFF.push(off);
+      _HEADING_COS.push(Math.cos(off));
+      _HEADING_SIN.push(Math.sin(off));
+      _HEADING_PEN.push(off * off * 9);
+    }
+  })();
+
+  function byMassDesc(a, b) { return b.mass - a.mass; }
 
   // ---------------------------------------------------------------- steering
   // Pick the safest, most profitable heading by scoring candidate angles.
@@ -307,50 +353,83 @@
     // sort-and-truncate left behind (equal distances keep scan order), and the
     // full case reuses the evicted worst object, so no decision allocates.
     var threats = _threatPool;
-    threats.length = 0;
-    var maxT = cfg.maxThreats;
-    w.segGrid.each(sx, sy, scanR + 60, function (it) {
-      if (it.owner === s) return;
-      var tvx = it.x - sx, tvy = it.y - sy;
-      var td2 = tvx * tvx + tvy * tvy;
-      var lim = scanR + it.r;
-      if (td2 > lim * lim) return;
-      if (threats.length === maxT) {
-        if (td2 >= threats[maxT - 1].d2) return;
-        var spare = threats[maxT - 1];   // the worst kept point: it is evicted below
-        spare.vx = tvx; spare.vy = tvy; spare.d2 = td2; spare.r = it.r; spare.need = 0;
-        var p = maxT - 1;
-        while (p > 0 && threats[p - 1].d2 > td2) { threats[p] = threats[p - 1]; p--; }
-        threats[p] = spare;
-      } else {
-        var t = threats[threats.length] || { vx: 0, vy: 0, need: 0, d2: 0, r: 0 };
-        t.vx = tvx; t.vy = tvy; t.d2 = td2; t.r = it.r; t.need = 0;
-        threats.push(t);
-        var p2 = threats.length - 1;
-        while (p2 > 0 && threats[p2 - 1].d2 > td2) { threats[p2] = threats[p2 - 1]; p2--; }
-        if (p2 !== threats.length - 1) threats[p2] = t;
+    var tLen = 0, maxT = cfg.maxThreats, worstD2 = Infinity;
+    var sg = w.segGrid, sgInv = sg.inv, sgBias = sg.bias, sgSpan = sg.span, sgCells = sg.cells;
+    var sr = scanR + 60;
+    var gx0 = ((sx - sr + sgBias) * sgInv) | 0, gx1 = ((sx + sr + sgBias) * sgInv) | 0;
+    var gy0 = ((sy - sr + sgBias) * sgInv) | 0, gy1 = ((sy + sr + sgBias) * sgInv) | 0;
+    if (gx0 < 0) gx0 = 0; if (gx1 >= sgSpan) gx1 = sgSpan - 1;
+    if (gy0 < 0) gy0 = 0; if (gy1 >= sgSpan) gy1 = sgSpan - 1;
+    for (var gy = gy0; gy <= gy1; gy++) {
+      var grow = gy * sgSpan;
+      for (var gx = gx0; gx <= gx1; gx++) {
+        var bucket = sgCells[grow + gx];
+        if (!bucket) continue;
+        for (var bi = 0, blen = bucket.length; bi < blen; bi++) {
+          var it = bucket[bi];
+          if (it.owner === s) continue;
+          var tvx = it.x - sx, tvy = it.y - sy;
+          var td2 = tvx * tvx + tvy * tvy;
+          if (td2 >= worstD2) continue;
+          var lim = scanR + it.r;
+          if (td2 > lim * lim) continue;
+          if (tLen === maxT) {
+            var spare = threats[maxT - 1];   // the worst kept point: it is evicted below
+            spare.vx = tvx; spare.vy = tvy; spare.d2 = td2; spare.r = it.r;
+            var p = maxT - 1;
+            while (p > 0 && threats[p - 1].d2 > td2) { threats[p] = threats[p - 1]; p--; }
+            threats[p] = spare;
+            worstD2 = threats[maxT - 1].d2;
+          } else {
+            var tObj = threats[tLen];
+            if (!tObj) { tObj = { vx: 0, vy: 0, need: 0, d2: 0, r: 0 }; threats[tLen] = tObj; }
+            tObj.vx = tvx; tObj.vy = tvy; tObj.d2 = td2; tObj.r = it.r;
+            var p2 = tLen;
+            while (p2 > 0 && threats[p2 - 1].d2 > td2) { threats[p2] = threats[p2 - 1]; p2--; }
+            threats[p2] = tObj;
+            tLen++;
+            if (tLen === maxT) worstD2 = threats[maxT - 1].d2;
+          }
+        }
       }
-    });
+    }
     var safeRad = s.r + 26;
-    for (var t0 = 0; t0 < threats.length; t0++) threats[t0].need = safeRad + threats[t0].r;
+    for (var t0 = 0; t0 < tLen; t0++) threats[t0].need = safeRad + threats[t0].r;
 
     // 2. food to eat (capped: a bot only weighs the handful of pellets it can reach soon).
     // each pellet collapses to a single weight times the heading dot product.
     var bites = _bitePool;
-    bites.length = 0;
-    var scanR2 = cfg.foodScanR * cfg.foodScanR;
-    w.foodGrid.each(sx, sy, cfg.foodScanR, function (fd) {
-      if (bites.length >= 22) return;
-      var fx0 = fd.x - sx, fy0 = fd.y - sy;
-      var d2f = fx0 * fx0 + fy0 * fy0;
-      if (d2f < scanR2) {
-        var fl = Math.sqrt(d2f) || 1;
-        var b = bites[bites.length] || { x: 0, y: 0, fl: 0, w: 0, minDot: 0 };
-        b.x = fx0; b.y = fy0; b.fl = fl; b.w = fd.v * 26 * (1 - fl / cfg.foodScanR) / fl;
-        b.minDot = 0.2 * fl;   // the heading loop's dot threshold, folded in once
-        bites.push(b);
+    var bLen = 0;
+    var scanR2 = cfg.foodScanR * cfg.foodScanR, invFoodScan = 1 / cfg.foodScanR;
+    var fg = w.foodGrid, fgInv = fg.inv, fgBias = fg.bias, fgSpan = fg.span, fgCells = fg.cells;
+    var fr = cfg.foodScanR;
+    var fx0g = ((sx - fr + fgBias) * fgInv) | 0, fx1g = ((sx + fr + fgBias) * fgInv) | 0;
+    var fy0g = ((sy - fr + fgBias) * fgInv) | 0, fy1g = ((sy + fr + fgBias) * fgInv) | 0;
+    if (fx0g < 0) fx0g = 0; if (fx1g >= fgSpan) fx1g = fgSpan - 1;
+    if (fy0g < 0) fy0g = 0; if (fy1g >= fgSpan) fy1g = fgSpan - 1;
+    foodScan:
+    for (var fy = fy0g; fy <= fy1g; fy++) {
+      var frow = fy * fgSpan;
+      for (var fx = fx0g; fx <= fx1g; fx++) {
+        var fbucket = fgCells[frow + fx];
+        if (!fbucket) continue;
+        for (var fbi = 0, fblen = fbucket.length; fbi < fblen; fbi++) {
+          var fd = fbucket[fbi];
+          if (fd.eaten) continue;
+          var fx0 = fd.x - sx, fy0 = fd.y - sy;
+          var d2f = fx0 * fx0 + fy0 * fy0;
+          if (d2f < scanR2) {
+            var fl = Math.sqrt(d2f) || 1;
+            var bObj = bites[bLen];
+            if (!bObj) { bObj = { x: 0, y: 0, fl: 0, w: 0, minDot: 0 }; bites[bLen] = bObj; }
+            bObj.x = fx0; bObj.y = fy0; bObj.fl = fl; bObj.w = fd.v * 26 * (1 - fl * invFoodScan) / fl;
+            bObj.minDot = 0.2 * fl;   // the heading loop's dot threshold, folded in once
+            bLen++;
+            if (bLen >= 22) break foodScan;
+          }
+        }
       }
-    });
+    }
 
     // 3. prey (a smaller snake worth hunting) and a hunter (worth fleeing) in
     // one pass over the snakes — the two scans only ever disagreed on mass,
@@ -393,8 +472,8 @@
       toCX = -sx / cl; toCY = -sy / cl;
     }
 
-    var N = cfg.headings, span = 2.5;                 // candidate headings, radians
-    var nThreats = threats.length, nBites = bites.length;
+    var N = cfg.headings;
+    var nThreats = tLen, nBites = bLen;
     // upper bound on everything a heading can gain but danger: each bite pays at
     // most w * fl (its dot never exceeds its length), hunt/flee pay at most
     // their weights, and the center pull at most 110 * centerPull. Danger only
@@ -407,10 +486,12 @@
     if (hunter) ub += fleeW;
     if (centerPull > 0) ub += 110 * centerPull;
     var best = s.angle, bestScore = -Infinity;
+    var baseC = Math.cos(s.angle), baseS = Math.sin(s.angle);
 
     for (var k = 0; k < N; k++) {
-      var a = s.angle + (k - (N - 1) / 2) * (span / (N - 1));
-      var ca = Math.cos(a), sa = Math.sin(a);
+      var oc = _HEADING_COS[k], os = _HEADING_SIN[k];
+      var ca = baseC * oc - baseS * os;
+      var sa = baseS * oc + baseC * os;
 
       // danger: closest approach of a threat along this heading
       var danger = 0, dead = false;
@@ -444,12 +525,10 @@
       // stay inside the ring
       if (centerPull > 0) score += (toCX * ca + toCY * sa) * 110 * centerPull;
 
-      // prefer small course corrections (smooth, lifelike steering) — a candidate
-      // sits within span/2 of s.angle, so the offset never needs wrapping
-      var turn = a - s.angle;
-      score -= turn * turn * 9;
+      // prefer small course corrections (smooth, lifelike steering)
+      score -= _HEADING_PEN[k];
 
-      if (score > bestScore) { bestScore = score; best = a; }
+      if (score > bestScore) { bestScore = score; best = s.angle + _HEADING_OFF[k]; }
     }
 
     s.aim = best;
@@ -460,7 +539,7 @@
       if (prey && preyD < 520) wish = true;
       if (hunter && hunterD < 300) wish = true;
       if (danger > 30) wish = true;
-      if (bites.length > 14) wish = true;
+      if (bLen > 14) wish = true;
     }
     s.boostWish = wish && Math.random() < d.boostAggro;
     s.boost = s.boostWish;
@@ -505,36 +584,70 @@
     var reach = s.r + 34, reach2 = reach * reach;
     var mouth = s.r + 4;
     var ate = false;
-    this.foodGrid.each(sx, sy, reach + 20, function (f) {
-      if (f.eaten) return;
-      var fx = f.x - sx, fy = f.y - sy;
-      var d2 = fx * fx + fy * fy;
-      var need = mouth + f.r;
-      if (d2 < need * need) {
-        f.eaten = true;
-        s.mass += f.v;
-        s.score += f.v;
-        s.eaten += 1;
-        ate = true;
-      } else if (d2 < reach2) {
-        // gentle magnet so pellets drift into the mouth
-        var d = Math.sqrt(d2) || 1;
-        var pull = (1 - d / reach) * 90 * dt;
-        f.x += (sx - f.x) / d * pull;
-        f.y += (sy - f.y) / d * pull;
+    var fg = this.foodGrid, inv = fg.inv, bias = fg.bias, span = fg.span, cells = fg.cells;
+    var r0 = reach + 20;
+    var x0 = ((sx - r0 + bias) * inv) | 0, x1 = ((sx + r0 + bias) * inv) | 0;
+    var y0 = ((sy - r0 + bias) * inv) | 0, y1 = ((sy + r0 + bias) * inv) | 0;
+    if (x0 < 0) x0 = 0; if (x1 >= span) x1 = span - 1;
+    if (y0 < 0) y0 = 0; if (y1 >= span) y1 = span - 1;
+    var invReach = 1 / reach;
+    for (var iy = y0; iy <= y1; iy++) {
+      var row = iy * span;
+      for (var ix = x0; ix <= x1; ix++) {
+        var bucket = cells[row + ix];
+        if (!bucket) continue;
+        for (var bi = 0, blen = bucket.length; bi < blen; bi++) {
+          var f = bucket[bi];
+          if (f.eaten) continue;
+          var fx = f.x - sx, fy = f.y - sy;
+          var d2 = fx * fx + fy * fy;
+          var need = mouth + f.r;
+          if (d2 < need * need) {
+            f.eaten = true;
+            s.mass += f.v;
+            s.score += f.v;
+            s.eaten += 1;
+            ate = true;
+          } else if (d2 < reach2) {
+            // gentle magnet so pellets drift into the mouth
+            var d = Math.sqrt(d2) || 1;
+            var pull = (1 - d * invReach) * 90 * dt / d;
+            f.x -= fx * pull;
+            f.y -= fy * pull;
+            var nci = fg.index(f.x, f.y);
+            if (nci !== f._ci) {
+              var ob = cells[f._ci], obi = f._bi, olast = ob.pop();
+              if (obi < ob.length) { ob[obi] = olast; olast._bi = obi; }
+              var nb = cells[nci];
+              if (!nb) { nb = []; cells[nci] = nb; fg.live.push(nb); }
+              f._ci = nci; f._bi = nb.length;
+              nb.push(f);
+              if (ob === bucket) { bi--; blen = bucket.length; }
+            }
+          }
+        }
       }
-    });
+    }
     return ate;
   };
 
   World.prototype.compactFood = function () {
-    // swap-remove: eaten pellets are sparse, and splice() shuffles the whole
-    // tail of the array for each one
+    // swap-remove eaten pellets from both food[] and their foodGrid bucket
     var food = this.food, j = food.length - 1;
+    var fcells = this.foodGrid.cells;
     for (var i = j; i >= 0; i--) {
-      if (food[i].eaten) { food[i] = food[j]; j--; }
+      var fi = food[i];
+      if (fi.eaten) {
+        if (fi._ci >= 0) {
+          var fb = fcells[fi._ci], fbi = fi._bi, flast = fb.pop();
+          if (fbi < fb.length) { fb[fbi] = flast; flast._bi = fbi; }
+          fi._ci = -1;
+        }
+        food[i] = food[j]; j--;
+      }
     }
     food.length = j + 1;
+    this._foodCount = food.length;
   };
 
   World.prototype.growBody = function (s, dropFood, dt) {
@@ -807,10 +920,10 @@
     this.time += dt;
     var i, s;
 
-    // --- refresh the food index (eaten pellets are flagged, not spliced mid-frame)
+    // --- sync foodGrid only if external code (tests/benches) mutated food[] directly;
+    // normal gameplay maintains foodGrid incrementally on spawn/eat/magnet-move
+    if (this.food.length !== this._foodCount) this.rebuildFoodGrid();
     this.compactFood();
-    this.foodGrid.clear();
-    for (i = 0; i < this.food.length; i++) this.foodGrid.insert(this.food[i].x, this.food[i].y, this.food[i]);
 
     // --- steering + movement
     for (i = 0; i < this.snakes.length; i++) {
@@ -849,23 +962,36 @@
     }
 
     // --- index every body point (every 2nd point is dense enough)
-    this.segGrid.clear();
+    var sg = this.segGrid, sgSpan = sg.span, sgInv = sg.inv, sgBias = sg.bias, sgCells = sg.cells, sgLive = sg.live;
+    sg.clear();
     var pool = this.segPool, pn = 0;
     for (i = 0; i < this.snakes.length; i++) {
       s = this.snakes[i];
       if (s.dead) continue;
-      var pts = s.pts;
+      var pts = s.pts, sr2 = s.r;
       for (var j = 0; j < pts.length; j += 2) {
-        var it = pool[pn] || (pool[pn] = { x: 0, y: 0, r: 0, owner: null, idx: 0 });
-        it.x = pts[j].x; it.y = pts[j].y; it.r = s.r; it.owner = s; it.idx = j;
-        this.segGrid.insert(it.x, it.y, it);
+        var pt = pts[j];
+        var it = pool[pn];
+        if (!it) { it = { x: 0, y: 0, r: 0, owner: null, idx: 0 }; pool[pn] = it; }
+        it.x = pt.x; it.y = pt.y; it.r = sr2; it.owner = s; it.idx = j;
+        var ix = ((pt.x + sgBias) * sgInv) | 0;
+        var iy = ((pt.y + sgBias) * sgInv) | 0;
+        if (ix < 0) ix = 0; else if (ix >= sgSpan) ix = sgSpan - 1;
+        if (iy < 0) iy = 0; else if (iy >= sgSpan) iy = sgSpan - 1;
+        var ci = iy * sgSpan + ix;
+        var sb = sgCells[ci];
+        if (sb) sb.push(it);
+        else { sb = [it]; sgCells[ci] = sb; sgLive.push(sb); }
         pn++;
       }
     }
-    pool.length = pn;      // release pooled items from dead snakes
+    // Keep pooled wrappers alive to avoid GC churn, but drop stale snake refs
+    for (i = pn; i < this._segPoolPrev; i++) pool[i].owner = null;
+    this._segPoolPrev = pn;
 
     // --- collisions
-    var doomed = [];
+    var doomed = this._doomed;
+    doomed.length = 0;
     for (i = 0; i < this.snakes.length; i++) {
       s = this.snakes[i];
       if (s.dead || s.grace > 0) continue;
@@ -874,27 +1000,40 @@
 
       // the wall kills
       var wall = this.radius - s.r;
-      if (hx * hx + hy * hy > wall * wall) { doomed.push([s, null]); continue; }
+      if (hx * hx + hy * hy > wall * wall) { doomed.push(s, null); continue; }
 
       // squared-distance touch test: forgiving, only a real touch counts, and
       // grazing a tail tip is safe — no sqrt anywhere in this scan
       var hit = null, hitD2 = Infinity;
       var soft = s.r * 0.55;
-      this.segGrid.each(hx, hy, s.r + 40, function (it) {
-        if (it.owner === s) return;
-        var dx = it.x - hx, dy = it.y - hy;
-        var d2 = dx * dx + dy * dy;
-        var need = it.r + soft;
-        if (d2 < need * need && d2 < hitD2) { hitD2 = d2; hit = it; }
-      });
+      var cr = s.r + 40;
+      var cx0 = ((hx - cr + sgBias) * sgInv) | 0, cx1 = ((hx + cr + sgBias) * sgInv) | 0;
+      var cy0 = ((hy - cr + sgBias) * sgInv) | 0, cy1 = ((hy + cr + sgBias) * sgInv) | 0;
+      if (cx0 < 0) cx0 = 0; if (cx1 >= sgSpan) cx1 = sgSpan - 1;
+      if (cy0 < 0) cy0 = 0; if (cy1 >= sgSpan) cy1 = sgSpan - 1;
+      for (var cy = cy0; cy <= cy1; cy++) {
+        var crow = cy * sgSpan;
+        for (var cx = cx0; cx <= cx1; cx++) {
+          var cb = sgCells[crow + cx];
+          if (!cb) continue;
+          for (var cbi = 0, cbl = cb.length; cbi < cbl; cbi++) {
+            var it2 = cb[cbi];
+            if (it2.owner === s) continue;
+            var dx2 = it2.x - hx, dy2 = it2.y - hy;
+            var d2c = dx2 * dx2 + dy2 * dy2;
+            var need2 = it2.r + soft;
+            if (d2c < need2 * need2 && d2c < hitD2) { hitD2 = d2c; hit = it2; }
+          }
+        }
+      }
       if (hit) {
-        doomed.push([s, hit.owner]);
-        if (hit.idx === 0 && hit.owner.grace <= 0) doomed.push([hit.owner, s]);   // head-to-head: both lose
+        doomed.push(s, hit.owner);
+        if (hit.idx === 0 && hit.owner.grace <= 0) doomed.push(hit.owner, s);   // head-to-head: both lose
       }
     }
 
     // --- resolve
-    for (i = 0; i < doomed.length; i++) this.killSnake(doomed[i][0], doomed[i][1]);
+    for (i = 0; i < doomed.length; i += 2) this.killSnake(doomed[i], doomed[i + 1]);
 
     // --- keep the field stocked
     var deficit = CFG.food.target - this.food.length;
@@ -913,20 +1052,24 @@
     if (alive < this.diffCfg.bots) {
       for (i = 0; i < 2 && alive + i < this.diffCfg.bots; i++) this.spawnSnake({});
     }
-    // drop corpses from the list. The old 140 threshold let the list grow to
-    // three times the population (45 -> 139 in 80 s of a ruthless match), and
-    // every loop over snakes — movement, both grids, collisions, the painter,
-    // the leaderboard — paid the dead entries. Keep a small margin so the
-    // filter does not run every step, and keep the player: the death card and
-    // the respawn paths still read the dead player object
+    // drop corpses from the list in place (zero allocation) while keeping the dead player
     if (this.snakes.length > this.diffCfg.bots + 24) {
-      this.snakes = this.snakes.filter(function (x) { return !x.dead || x.player; });
+      var wIdx = 0;
+      for (i = 0; i < this.snakes.length; i++) {
+        var sk = this.snakes[i];
+        if (!sk.dead || sk.player) this.snakes[wIdx++] = sk;
+      }
+      this.snakes.length = wIdx;
     }
   };
 
   // ---------------------------------------------------------------- views
   World.prototype.rank = function (s) {
-    if (!s || s.dead) return this.snakes.filter(function (x) { return !x.dead; }).length + 1;
+    if (!s || s.dead) {
+      var cnt = 0;
+      for (var k = 0; k < this.snakes.length; k++) if (!this.snakes[k].dead) cnt++;
+      return cnt + 1;
+    }
     var n = 1;
     for (var i = 0; i < this.snakes.length; i++) {
       var o = this.snakes[i];
@@ -937,11 +1080,19 @@
   };
 
   World.prototype.leaderboard = function (n) {
-    var alive = this.snakes.filter(function (x) { return !x.dead; });
-    alive.sort(function (a, b) { return b.mass - a.mass; });
-    return alive.slice(0, n || 10).map(function (x) {
-      return { id: x.id, name: x.name, mass: Math.round(x.mass), player: x.player, skin: x.skin };
-    });
+    var alive = this._alive;
+    alive.length = 0;
+    for (var i = 0; i < this.snakes.length; i++) {
+      if (!this.snakes[i].dead) alive.push(this.snakes[i]);
+    }
+    alive.sort(byMassDesc);
+    var lim = Math.min(n || 10, alive.length);
+    var out = new Array(lim);
+    for (var j = 0; j < lim; j++) {
+      var x = alive[j];
+      out[j] = { id: x.id, name: x.name, mass: Math.round(x.mass), player: x.player, skin: x.skin };
+    }
+    return out;
   };
 
   global.Mineserpent = {

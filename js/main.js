@@ -176,22 +176,34 @@
   }
 
   // ------------------------------------------------------------- input
-  // world point under a pointer event — a click names a square on the board
-  function pointerWorld(e) {
+  // Cached canvas offset and mobile flag updated on resize so touchmove/mousemove
+  // and frame() never trigger synchronous layout via getBoundingClientRect().
+  var canvasLeft = 0, canvasTop = 0;
+  var mobileViewport = window.innerWidth <= 720 || window.innerHeight <= 500;
+  var _hoverPt = { x: 0, y: 0 };
+  function syncViewportMetrics() {
     var r = canvas.getBoundingClientRect();
+    canvasLeft = r.left;
+    canvasTop = r.top;
+    mobileViewport = window.innerWidth <= 720 || window.innerHeight <= 500;
+  }
+  window.addEventListener('resize', syncViewportMetrics);
+  syncViewportMetrics();
+
+  // world point under a pointer event — a click names a square on the board
+  function pointerWorld(e, out) {
     var z = cam.zoom || 1;
-    return {
-      x: cam.x + (e.clientX - r.left - R.w / 2) / z,
-      y: cam.y + (e.clientY - r.top - R.h / 2) / z
-    };
+    out = out || { x: 0, y: 0 };
+    out.x = cam.x + (e.clientX - canvasLeft - R.w / 2) / z;
+    out.y = cam.y + (e.clientY - canvasTop - R.h / 2) / z;
+    return out;
   }
 
   canvas.addEventListener('mousemove', function (e) {
-    var r = canvas.getBoundingClientRect();
-    input.mx = e.clientX - r.left;
-    input.my = e.clientY - r.top;
+    input.mx = e.clientX - canvasLeft;
+    input.my = e.clientY - canvasTop;
     // the square under the pointer is where a click would dig: mark it
-    if (world && state === 'playing' && me && !me.dead) world.hover = pointerWorld(e);
+    if (world && state === 'playing' && me && !me.dead) world.hover = pointerWorld(e, _hoverPt);
   });
   canvas.addEventListener('mousedown', function (e) {
     if (touchSeen) return;               // taps steer only: they must not dig squares
@@ -259,16 +271,24 @@
   });
 
   // touch: drag to steer, the on-screen button to boost
+  // CSS touch-action: none on #game prevents browser panning/zooming on the compositor
+  // thread, so touchmove can be passive (zero input-blocking stalls on mobile).
   canvas.addEventListener('touchstart', handleTouch, { passive: false });
-  canvas.addEventListener('touchmove', handleTouch, { passive: false });
+  canvas.addEventListener('touchmove', handleTouchMove, { passive: true });
   function handleTouch(e) {
     e.preventDefault();
     touchSeen = true;
     var t = e.touches[0];
-    var r = canvas.getBoundingClientRect();
-    input.mx = t.clientX - r.left;
-    input.my = t.clientY - r.top;
+    input.mx = t.clientX - canvasLeft;
+    input.my = t.clientY - canvasTop;
     // touch has no pointer parked on a square: the cursor goes back to the head
+    if (world) world.hover = null;
+  }
+  function handleTouchMove(e) {
+    touchSeen = true;
+    var t = e.touches[0];
+    input.mx = t.clientX - canvasLeft;
+    input.my = t.clientY - canvasTop;
     if (world) world.hover = null;
   }
   el('boostbtn').addEventListener('touchstart', function (e) { e.preventDefault(); input.boost = true; }, { passive: false });
@@ -309,14 +329,13 @@
   // drops the distant halos further still.
   var FIDELITY = {
     high: {},
-    // a floor of 10 device px keeps 267 of the wide-open board's 1287 halos and
-    // 197 of the 201 mid-play ones: the four smallest pellets there lose their
-    // glow, 0.03% of pixels, max delta 26
-    medium: { rimGrow: 0, veilAlpha: 0, glowMinPx: 10 },
-    // Low also stops painting halos that are under 12 device px across: at the
-    // wide-open camera that is every halo (5.9–11.8 px), and 1.96% of pixels
-    // move there and 0.25% mid-play, for 58% of the food pass
-    low: { rimGrow: 0, veilAlpha: 0, glassPlayerOnly: true, glowMinPx: 12 }
+    // Medium removes your own halo/veil, tightens the CSS-px halo floor, gently
+    // simplifies curves, and caps backing-store DPR at 1.5x (44% fewer pixels than 2x)
+    medium: { rimGrow: 0, veilAlpha: 0, glowMinPx: 10, decimatePx: 0.35 },
+    // Low also renders bots as solid tubes (no per-bot dashed strokes), skips
+    // the full-screen vignette texture blend, keeps glows for big pellets only,
+    // and caps DPR at 1.25x (61% fewer pixels than 2x) to hold 60 FPS on low-end phones
+    low: { rimGrow: 0, veilAlpha: 0, glassPlayerOnly: true, glowMinPx: 16, decimatePx: 0.45, vignette: false }
   };
   window.MineserpentFidelity = FIDELITY;   // bench-pass reads the same table
   // the shipped table, copied before anything moves it: a level writes every knob
@@ -326,25 +345,42 @@
   window.MineserpentLook0 = LOOK0;         // bench-pass pins this as its baseline
 
   var gfxLevel = 'high';
-  function setFidelity(level) {
+  function setFidelity(level, savePref) {
     if (!FIDELITY[level]) level = 'high';
     gfxLevel = level;
     var off = FIDELITY[level];
     for (var k1 in LOOK0) R.LOOK[k1] = (k1 in off) ? off[k1] : LOOK0[k1];
     R.refreshPaints();
-    // the level is a session setting, not a per-run one, so whatever picked it —
-    // the menu, the HUD button, G or a replay URL — is mirrored into the menu's
-    // select: newRun honours a select that disagrees to catch a menu pick no
-    // change event reported, and without this mirror a level taken mid-run would
-    // look like exactly that and walk back to High at the next respawn
+    // High keeps full 2x HiDPI; Medium caps at 1.5x; Low caps at 1.25x (with
+    // smooth scaling — far sharper than the reverted 1x nearest-neighbor test
+    // while cutting 61% of fragment fill-rate vs 2x on low-end mobile GPUs)
+    var wantDpr = level === 'high' ? 2 : (level === 'medium' ? 1.5 : 1.25);
+    if (R.maxDpr !== wantDpr) {
+      R.maxDpr = wantDpr;
+      if (R.canvas) R.resize();
+    } else if (!R.LOOK.vignette && R.vignetteBitmap) {
+      R.vignetteBitmap = null;
+    }
     dom.fidelity.value = level;
     dom.gfx.textContent = 'Graphics: ' + level;
+    if (savePref) {
+      try { localStorage.setItem('mineserpent.fidelity', level); } catch (e) { }
+    }
   }
   function cycleFidelity() {
-    setFidelity(gfxLevel === 'high' ? 'medium' : gfxLevel === 'medium' ? 'low' : 'high');
+    setFidelity(gfxLevel === 'high' ? 'medium' : gfxLevel === 'medium' ? 'low' : 'high', true);
   }
-  setFidelity(dom.fidelity.value);
-  dom.fidelity.addEventListener('change', function () { setFidelity(dom.fidelity.value); });
+  function defaultFidelity() {
+    try {
+      var saved = localStorage.getItem('mineserpent.fidelity');
+      if (saved && FIDELITY[saved]) return saved;
+    } catch (e) { }
+    var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    if (mobileViewport || coarse) return 'low';
+    return dom.fidelity.value;
+  }
+  setFidelity(defaultFidelity(), false);
+  dom.fidelity.addEventListener('change', function () { setFidelity(dom.fidelity.value, true); });
   dom.gfx.addEventListener('click', cycleFidelity);
 
   // ------------------------------------------------------------- skin picker
@@ -428,7 +464,7 @@
   // compact HUD — a two-row leaderboard, hidden while dead. Read at HUD rate
   // (5 Hz), so a rotation is picked up without a resize listener.
   function isMobile() {
-    return window.innerWidth <= 720 || window.innerHeight <= 500;
+    return mobileViewport;
   }
 
   // the player's own row when they sit outside the visible board: the same
@@ -439,52 +475,123 @@
   }
 
   var hudTick = 0;
+  var hudLast = {
+    boardHidden: null, topFill: '', topLen: '',
+    length: '', kills: '', rank: '', boost: '', canBoost: null,
+    swept: '', mines: ''
+  };
+  // Reused DOM rows for #board so 5 Hz leaderboard updates never call innerHTML
+  // or allocate/destroy DOM subtrees during gameplay.
+  var boardPool = [];
+  function syncBoardRows(entries) {
+    var n = entries.length;
+    while (boardPool.length < n) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var rk = document.createElement('span'); rk.className = 'rk';
+      var nm = document.createElement('span'); nm.className = 'nm';
+      var len = document.createElement('span'); len.className = 'len';
+      row.appendChild(rk); row.appendChild(nm); row.appendChild(len);
+      dom.board.appendChild(row);
+      boardPool.push({ row: row, rk: rk, nm: nm, len: len, lastRk: '', lastNm: '', lastLen: '', lastYou: false, attached: true });
+    }
+    for (var i = 0; i < boardPool.length; i++) {
+      var slot = boardPool[i];
+      if (i < n) {
+        var e = entries[i];
+        if (!slot.attached) { dom.board.appendChild(slot.row); slot.attached = true; }
+        if (slot.lastYou !== e.you) { slot.lastYou = e.you; slot.row.className = e.you ? 'row you' : 'row'; }
+        var rks = String(e.rk);
+        if (slot.lastRk !== rks) { slot.lastRk = rks; slot.rk.textContent = rks; }
+        if (slot.lastNm !== e.nm) { slot.lastNm = e.nm; slot.nm.textContent = e.nm; }
+        var lens = String(e.len);
+        if (slot.lastLen !== lens) { slot.lastLen = lens; slot.len.textContent = lens; }
+      } else if (slot.attached) {
+        dom.board.removeChild(slot.row);
+        slot.attached = false;
+      }
+    }
+  }
+  var _boardEntries = [];
   function updateHud() {
     hudTick++;
-    if (hudTick % 12 !== 0) return;
-    var mobile = isMobile();
-    // on mobile the panel hides while dead: the death card is up, and the
-    // board only ever shows two rows of other people's ranks behind it
-    dom.boardPanel.classList.toggle('hidden', mobile && me && me.dead);
-    // mobile shows two rows: first place, and your place unless you are in
-    // the top two (first place fills the other slot with second)
+    var phase = hudTick % 12;
+    // Stagger minimap (phase 6) away from DOM text/board updates (phase 0) so
+    // the 5 Hz HUD budget never stacks into a single-frame stutter spike.
+    if (phase === 6) {
+      R.drawMinimap(world, dom.minimap, me);
+      return;
+    }
+    if (phase !== 0) return;
+    var mobile = mobileViewport;
+    var hideBoard = !!(mobile && me && me.dead);
+    if (hideBoard !== hudLast.boardHidden) {
+      hudLast.boardHidden = hideBoard;
+      dom.boardPanel.classList.toggle('hidden', hideBoard);
+    }
     var board = world.leaderboard(mobile ? 2 : 10);
-    var rows = [];
+    var entries = _boardEntries;
+    var en = 0;
     for (var i = 0; i < board.length; i++) {
       var b = board[i];
-      rows.push('<div class="row' + (b.player ? ' you' : '') + '"><span class="rk">' + (i + 1) +
-        '</span><span class="nm">' + escapeHtml(b.name) + '</span><span class="len">' + b.mass + '</span></div>');
+      var o = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
+      o.rk = i + 1; o.nm = b.name; o.len = b.mass; o.you = !!b.player;
+      en++;
     }
     var myRank = (me && !me.dead) ? world.rank(me) : 0;
     if (mobile) {
-      // the board is [first, second]: outside the top two, the second slot
-      // becomes yours
       if (myRank > 2) {
-        if (rows.length > 1) rows.pop();
-        rows.push(youRowHtml(myRank));
+        if (en > 1) en--;
+        var o2 = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
+        o2.rk = myRank; o2.nm = me.name; o2.len = Math.round(me.score); o2.you = true;
+        en++;
       }
     } else if (myRank > 10) {
-      rows.push(youRowHtml(myRank));
+      var o3 = entries[en] || (entries[en] = { rk: 0, nm: '', len: 0, you: false });
+      o3.rk = myRank; o3.nm = me.name; o3.len = Math.round(me.score); o3.you = true;
+      en++;
     }
-    dom.board.innerHTML = rows.join('');
+    entries.length = en;
+    syncBoardRows(entries);
 
     var topMass = board.length ? board[0].mass : 1;
-    dom.topfill.style.width = Math.min(100, (me && !me.dead ? me.mass / topMass : 0) * 100).toFixed(1) + '%';
-    dom.toplen.textContent = Math.round(topMass);
+    var topRatio = Math.min(1, me && !me.dead ? me.mass / topMass : 0);
+    var topFillStr = 'scaleX(' + topRatio.toFixed(3) + ')';
+    if (topFillStr !== hudLast.topFill) {
+      hudLast.topFill = topFillStr;
+      dom.topfill.style.transform = topFillStr;
+    }
+    var topLenStr = String(Math.round(topMass));
+    if (topLenStr !== hudLast.topLen) {
+      hudLast.topLen = topLenStr;
+      dom.toplen.textContent = topLenStr;
+    }
 
     if (me) {
-      dom.length.textContent = Math.round(me.score);
-      dom.kills.textContent = me.kills;
-      dom.rank.textContent = world.rank(me);
+      var lenStr = String(Math.round(me.score));
+      if (lenStr !== hudLast.length) { hudLast.length = lenStr; dom.length.textContent = lenStr; }
+      var killsStr = String(me.kills);
+      if (killsStr !== hudLast.kills) { hudLast.kills = killsStr; dom.kills.textContent = killsStr; }
+      var rankStr = String(myRank || world.rank(me));
+      if (rankStr !== hudLast.rank) { hudLast.rank = rankStr; dom.rank.textContent = rankStr; }
       var canBoost = me.mass > CFG.snake.boostMinMass;
       var fuel = (me.mass - CFG.snake.boostMinMass) / (CFG.snake.boostMinMass * 2);
-      dom.boost.style.width = Math.max(3, Math.min(100, fuel * 100)).toFixed(0) + '%';
-      dom.boost.parentNode.classList.toggle('ready', canBoost);
+      var boostRatio = Math.max(0.03, Math.min(1, fuel));
+      var boostStr = 'scaleX(' + boostRatio.toFixed(2) + ')';
+      if (boostStr !== hudLast.boost) {
+        hudLast.boost = boostStr;
+        dom.boost.style.transform = boostStr;
+      }
+      if (canBoost !== hudLast.canBoost) {
+        hudLast.canBoost = canBoost;
+        dom.boost.parentNode.classList.toggle('ready', canBoost);
+      }
       var sw = world.sweeper;
-      dom.swept.textContent = sw.revealed + '/' + sw.safeTotal;
-      dom.mines.textContent = Math.max(0, sw.minesTotal - sw.flags);
+      var sweptStr = sw.revealed + '/' + sw.safeTotal;
+      if (sweptStr !== hudLast.swept) { hudLast.swept = sweptStr; dom.swept.textContent = sweptStr; }
+      var minesStr = String(Math.max(0, sw.minesTotal - sw.flags));
+      if (minesStr !== hudLast.mines) { hudLast.mines = minesStr; dom.mines.textContent = minesStr; }
     }
-    R.drawMinimap(world, dom.minimap, me);
   }
 
   function escapeHtml(s) {
@@ -537,7 +644,8 @@
       washRevealed: [0, 0.3], washFlag: [0, 0.3], washMine: [0, 0.5],
       cursorAlpha: [0, 1], numScale: [0.15, 0.8],
       spokes: [0, 8, 1], numMinPx: [0, 40, 2],
-      glowMul: [0, 3, 0.1], glowMinPx: [0, 24, 2]
+      glowMul: [0, 3, 0.1], glowMinPx: [0, 24, 2],
+      decimatePx: [0, 1, 0.05], vignette: [0, 1, 1]
     };
     // only these four go through buildPaints, so only they need the strings re-derived
     var paints = { washRevealed: 1, washFlag: 1, washMine: 1, cursorAlpha: 1 };
@@ -660,6 +768,7 @@
   var acc = 0;
   var last = performance.now();
   var fps = 60;
+  var camView = { x: 0, y: 0, zoom: 1, shakeX: 0, shakeY: 0, lerp: 1 };
 
   function frame(now) {
     var dt = Math.min(0.25, (now - last) / 1000);
@@ -669,8 +778,9 @@
 
     var lerp = 1;
     if (world && state !== 'menu') {
+      var maxSteps = mobileViewport ? 2 : 4;
       var steps = 0;
-      while (acc >= STEP && steps < 4) { world.step(STEP); acc -= STEP; steps++; }
+      while (acc >= STEP && steps < maxSteps) { world.step(STEP); acc -= STEP; steps++; }
       if (acc > STEP) acc = STEP;   // cap the backlog at one step, so lerp stays in [0,1]
       lerp = acc / STEP;            // the painter interpolates between the last two steps
       drainEvents();
@@ -748,12 +858,12 @@
     lastKills = me ? me.kills : 0;
 
     if (world) {
-      var camView = {
-        x: cam.x, y: cam.y, zoom: cam.zoom,
-        shakeX: (Math.random() - 0.5) * shake,
-        shakeY: (Math.random() - 0.5) * shake,
-        lerp: lerp
-      };
+      camView.x = cam.x;
+      camView.y = cam.y;
+      camView.zoom = cam.zoom;
+      camView.shakeX = shake > 0.01 ? (Math.random() - 0.5) * shake : 0;
+      camView.shakeY = shake > 0.01 ? (Math.random() - 0.5) * shake : 0;
+      camView.lerp = lerp;
       // only the lab pays the clock: with the panel hidden the call stays bare,
       // so the shipped loop spends nothing on the readout
       if (tuneOn) {
