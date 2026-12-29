@@ -109,6 +109,32 @@ for (const [w, h, label, mobileView] of VIEWPORTS) {
 
   await tab.screenshot({ path: join(out, `${label}-game.png`) });
 
+  // on tall-phone, verify that being rank #1 flips #top-hint to show rank #2
+  let rank2Info = null;
+  if (label === 'tall-phone') {
+    const alive = await tab.evaluate(() => {
+      const me = window.MineserpentGame.me();
+      if (!me || me.dead) return null;
+      me.mass = 9999; me.score = 9999;
+      return true;
+    });
+    if (alive) {
+      await new Promise(r => setTimeout(r, 350));
+      rank2Info = await tab.evaluate(() => {
+        const w = window.MineserpentGame.world();
+        const top2 = w.leaderboard(2);
+        const th = document.getElementById('top-hint').getBoundingClientRect();
+        return {
+          lbl: document.getElementById('top-lbl').textContent,
+          len: document.getElementById('top-len').textContent,
+          h: th.height,
+          expectName: top2[1] ? top2[1].name : '',
+          expectLen: top2[1] ? String(Math.round(top2[1].mass)) : '',
+        };
+      });
+    }
+  }
+
   // kill the player: leaderboard stays hidden on mobile/tablets and visible on desktop
   await tab.evaluate(`window.MineserpentGame.kill();`);
   await new Promise(r => setTimeout(r, 700));   // updateHud runs every 12 frames
@@ -126,7 +152,12 @@ for (const [w, h, label, mobileView] of VIEWPORTS) {
     if (!play.boostBtnVisible) boardProblems.push('#boostbtn should be visible on mobile/tablet');
     if (play.topHintH > 20) boardProblems.push(`#top-hint wrapped or grew too tall (${play.topHintH.toFixed(1)}px > 20px)`);
     if (play.topHintRight > play.statsRight + 1) boardProblems.push(`#top-hint overflows #stats (${play.topHintRight.toFixed(0)} > ${play.statsRight.toFixed(0)})`);
-    if (!play.topLbl.startsWith('#1 ')) boardProblems.push(`mobile #top-lbl is '${play.topLbl}', expected '#1 ...'`);
+    if (!play.topLbl.startsWith('#1 ') && !play.topLbl.startsWith('#2 ')) boardProblems.push(`mobile #top-lbl is '${play.topLbl}', expected '#1 ...' or '#2 ...'`);
+    if (rank2Info) {
+      if (rank2Info.lbl !== '#2 ' + rank2Info.expectName) boardProblems.push(`when #1, #top-lbl is '${rank2Info.lbl}', expected '#2 ${rank2Info.expectName}'`);
+      if (rank2Info.len !== rank2Info.expectLen) boardProblems.push(`when #1, #top-len is '${rank2Info.len}', expected '${rank2Info.expectLen}'`);
+      if (rank2Info.h > 20) boardProblems.push(`when #1, #top-hint wrapped (${rank2Info.h.toFixed(1)}px > 20px)`);
+    }
     if (!play.topLen) boardProblems.push('mobile #top-len is empty');
     if (play.fidelity !== 'low') boardProblems.push(`mobile default fidelity is '${play.fidelity}', expected 'low'`);
     if (play.dpr !== 1.25) boardProblems.push(`mobile Low dpr is ${play.dpr}, expected 1.25`);

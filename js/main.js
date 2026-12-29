@@ -515,12 +515,24 @@
     }
     if (phase !== 0) return;
     var mobile = mobileViewport;
-    var board = world.leaderboard(mobile ? 1 : 10);
+    var board = world.leaderboard(mobile ? 2 : 10);
     var myRank = (me && !me.dead) ? world.rank(me) : 0;
-    var topLblStr, topYou;
+    var topMass = board.length ? board[0].mass : 1;
+    var topLblStr, topLenVal, topYou;
     if (mobile) {
-      topLblStr = board.length ? ('#1 ' + board[0].name) : 'Best:';
-      topYou = !!(board.length && board[0].player);
+      if (board.length > 1 && board[0].player) {
+        topLblStr = '#2 ' + board[1].name;
+        topLenVal = board[1].mass;
+        topYou = false;
+      } else if (board.length) {
+        topLblStr = '#1 ' + board[0].name;
+        topLenVal = board[0].mass;
+        topYou = !!board[0].player;
+      } else {
+        topLblStr = 'Best:';
+        topLenVal = 0;
+        topYou = false;
+      }
     } else {
       var entries = _boardEntries;
       var en = 0;
@@ -538,6 +550,7 @@
       entries.length = en;
       syncBoardRows(entries);
       topLblStr = 'Best:';
+      topLenVal = topMass;
       topYou = false;
     }
 
@@ -549,14 +562,13 @@
       hudLast.topYou = topYou;
       dom.topHint.classList.toggle('you', topYou);
     }
-    var topMass = board.length ? board[0].mass : 1;
     var topRatio = Math.min(1, me && !me.dead ? me.mass / topMass : 0);
     var topFillStr = 'scaleX(' + topRatio.toFixed(3) + ')';
     if (topFillStr !== hudLast.topFill) {
       hudLast.topFill = topFillStr;
       dom.topfill.style.transform = topFillStr;
     }
-    var topLenStr = String(Math.round(topMass));
+    var topLenStr = String(Math.round(topLenVal));
     if (topLenStr !== hudLast.topLen) {
       hudLast.topLen = topLenStr;
       dom.toplen.textContent = topLenStr;
