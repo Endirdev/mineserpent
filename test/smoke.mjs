@@ -379,6 +379,114 @@ function testLeaderboardAndRank() {
   assert(after.length === 2 && after[0].id === a.id, 'dead snakes are excluded from leaderboard');
 }
 
+function aiArena(diff = 'ruthless') {
+  const w = new S.World({ difficulty: diff });
+  w.snakes.length = 0;
+  w.player = null;
+  w.food.length = 0;
+  w.rebuildFoodGrid();
+  w.rebuildSegGrid();
+  return w;
+}
+
+function testBotFoodUnbiased() {
+  const w = aiArena();
+  const bot = make(w, 0, 0, 0, { bot: true, mass: 30 });
+  bot.think = 0;
+  // 30 weak pellets in NW corner that previously filled the 22-pellet cap early
+  for (let i = 0; i < 30; i++) {
+    w.spawnFood(-220 + (i % 6) * 18, -220 + Math.floor(i / 6) * 18, 0.8, 3.5);
+  }
+  // High-value feast directly SE in front of the bot
+  for (let i = 0; i < 5; i++) {
+    w.spawnFood(90 + i * 10, 45 + i * 6, 6.0, 6.0);
+  }
+  w.rebuildSegGrid();
+  w.step(DT);
+  assert(bot.aim > 0.1 && bot.aim < 1.2, 'bot sees SE high-value food despite >22 NW pellets');
+}
+
+function testBotNoBehindEviction() {
+  const w = aiArena();
+  const bot = make(w, 0, 0, 0, { bot: true, mass: 30 });
+  bot.think = 0;
+  // Dense snake right behind the bot (>34 segGrid points within 120px behind)
+  const behind = make(w, -40, 0, 0, { bot: false, mass: 400 });
+  for (let i = 0; i < behind.pts.length; i++) {
+    const a = i * 0.25;
+    const rad = 25 + (i % 40) * 2;
+    behind.pts[i].x = -75 - Math.abs(Math.cos(a)) * rad;
+    behind.pts[i].y = Math.sin(a) * rad * 0.6;
+  }
+  // Lethal wall directly ahead of the bot
+  const ahead = make(w, 150, -140, -Math.PI / 2, { bot: false, mass: 60 });
+  for (let i = 0; i < ahead.pts.length; i++) {
+    ahead.pts[i].x = 150;
+    ahead.pts[i].y = -140 + i * 6.5;
+  }
+  w.rebuildSegGrid();
+  w.step(DT);
+  assert(Math.abs(bot.aim) > 0.5, 'behind-the-head segments do not evict a lethal wall ahead');
+}
+
+function testBotIgnoresDeadSegs() {
+  const w = aiArena();
+  const bot = make(w, 0, 0, 0, { bot: true, mass: 30 });
+  bot.think = 0;
+  const corpse = make(w, 95, -90, -Math.PI / 2, { bot: false, mass: 60 });
+  for (let i = 0; i < corpse.pts.length; i++) {
+    corpse.pts[i].x = 95;
+    corpse.pts[i].y = -90 + i * 6.5;
+  }
+  // Build segGrid while alive, then kill without rebuilding (same state as frame after death)
+  w.rebuildSegGrid();
+  w.killSnake(corpse, null);
+  w.food.length = 0;
+  w.rebuildFoodGrid();
+  w.spawnFood(130, 0, 6.0, 6.0);
+  w.step(DT);
+  assert(Math.abs(bot.aim) < 0.25, 'bot ignores stale dead-snake segments in segGrid');
+}
+
+function testBotWallAvoidance() {
+  const w = aiArena('ruthless');
+  const bot = make(w, w.radius - 130, 0, 0, { bot: true, mass: 200 });
+  bot.think = 0;
+  bot.boost = true;
+  // Lure pellets right on the lethal red ring
+  for (let i = 0; i < 6; i++) w.spawnFood(w.radius - 18, -25 + i * 10, 6.0, 6.0);
+  w.rebuildSegGrid();
+  for (let i = 0; i < 180; i++) {
+    // Prevent ambient repopulation from interfering
+    w.snakes.length = 1;
+    w.step(DT);
+  }
+  assert(!bot.dead, 'boosting bot near the ring cancels boost and turns inward despite wall food');
+}
+
+function testBotNoLeakedDangerBoost() {
+  const w = aiArena('ruthless');
+  const bot = make(w, 0, 0, 0, { bot: true, mass: 100 });
+  bot.think = 0;
+  bot.boost = false;
+  // Place an enemy ONLY at -71.6 deg (far left, k = 16); straight ahead is clear
+  const side = make(w, 30, -90, -Math.PI / 2, { bot: false, mass: 100 });
+  for (let i = 0; i < side.pts.length; i++) {
+    side.pts[i].x = 30 + (i % 4) * 5;
+    side.pts[i].y = -90 - i * 4;
+  }
+  w.rebuildSegGrid();
+  // Temporarily force boostAggro = 1 so any leaked danger trigger would always fire
+  const prevAggro = w.diffCfg.boostAggro;
+  w.diffCfg.boostAggro = 1.0;
+  try {
+    w.step(DT);
+  } finally {
+    w.diffCfg.boostAggro = prevAggro;
+  }
+  assert(!bot.boost, 'danger on far-left heading k=16 does not trigger boost when ahead is clear');
+}
+
 console.log('--- rule tests ----------------------------------------------');
 testCutOff();
 testHeadOn();
@@ -396,6 +504,11 @@ testClearBoard();
 testSpawnSafe();
 testFoodGridSync();
 testLeaderboardAndRank();
+testBotFoodUnbiased();
+testBotNoBehindEviction();
+testBotIgnoresDeadSegs();
+testBotWallAvoidance();
+testBotNoLeakedDangerBoost();
 
 assert(alive.length >= world.diffCfg.bots - 2, 'arena stays stocked with snakes');
 assert(deaths > 0, 'snakes die (collisions and the wall are firing)');

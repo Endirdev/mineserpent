@@ -183,7 +183,8 @@
     this.digsMade = 0;     // dig counter: the first dig of a run never hits a mine
     this.dead = false;
     this.grace = CFG.snake.graceTime;
-    this.boostWish = false;
+    this.boostUntil = 0;
+    this.boostCoolUntil = 0;
     // stagger the first steering decision: every snake was born with think 0, so
     // a fresh board (and every respawn wave) made all ~44 bots decide on the same
     // step. Spread by id — no PRNG spent, so seeded benches keep their stream
@@ -225,6 +226,8 @@
     this.segGrid = new Grid(110, CFG.world.radius);
     this.segPool = [];
     this._segPoolPrev = 0;
+    this._maxSnakeR = massToRadius(CFG.snake.startMass);
+    this._maxFoodV = 6.0;
     this._foodCount = 0;
     this._doomed = [];
     this._alive = [];
@@ -233,7 +236,39 @@
 
     for (var i = 0; i < CFG.food.target; i++) this.spawnFood();
     for (var b = 0; b < this.diffCfg.bots; b++) this.spawnSnake({});
+    this.rebuildSegGrid();
   }
+
+  World.prototype.rebuildSegGrid = function () {
+    var sg = this.segGrid, sgSpan = sg.span, sgInv = sg.inv, sgBias = sg.bias, sgCells = sg.cells, sgLive = sg.live;
+    sg.clear();
+    var pool = this.segPool, pn = 0, maxR = 12;
+    for (var i = 0; i < this.snakes.length; i++) {
+      var s = this.snakes[i];
+      if (s.dead) continue;
+      var pts = s.pts, sr2 = s.r;
+      if (sr2 > maxR) maxR = sr2;
+      for (var j = 0; j < pts.length; j += 2) {
+        var pt = pts[j];
+        var it = pool[pn];
+        if (!it) { it = { x: 0, y: 0, r: 0, owner: null, idx: 0 }; pool[pn] = it; }
+        it.x = pt.x; it.y = pt.y; it.r = sr2; it.owner = s; it.idx = j;
+        var ix = ((pt.x + sgBias) * sgInv) | 0;
+        var iy = ((pt.y + sgBias) * sgInv) | 0;
+        if (ix < 0) ix = 0; else if (ix >= sgSpan) ix = sgSpan - 1;
+        if (iy < 0) iy = 0; else if (iy >= sgSpan) iy = sgSpan - 1;
+        var ci = iy * sgSpan + ix;
+        var sb = sgCells[ci];
+        if (sb) sb.push(it);
+        else { sb = [it]; sgCells[ci] = sb; sgLive.push(sb); }
+        pn++;
+      }
+    }
+    // Keep pooled wrappers alive to avoid GC churn, but drop stale snake refs
+    for (var k = pn; k < this._segPoolPrev; k++) pool[k].owner = null;
+    this._segPoolPrev = pn;
+    this._maxSnakeR = maxR;
+  };
 
   World.prototype.rebuildFoodGrid = function () {
     var fg = this.foodGrid, cells = fg.cells, live = fg.live;
@@ -265,6 +300,7 @@
     var b = fg.cells[ci];
     if (!b) { b = []; fg.cells[ci] = b; fg.live.push(b); }
     f = { x: x, y: y, v: value, r: radius, hue: randInt(0, 3), _ci: ci, _bi: b.length };
+    if (value > this._maxFoodV) this._maxFoodV = value;
     b.push(f);
     this.food.push(f);
     this._foodCount++;
@@ -306,19 +342,45 @@
   Snake.prototype.x = function () { return this.pts[0].x; };
   Snake.prototype.y = function () { return this.pts[0].y; };
 
-  // reused scratch for the per-decision steering lists: threats and bites are
-  // built and thrown away on every decision, so the objects themselves are kept
-  // module-level and only their fields are rewritten. Safe single-threadedly:
-  // steerBot never returns mid-build and holds no reference past the call.
-  var _threatPool = [];
-  var _bitePool = [];
+  // Flat SoA scratch buffers for per-decision steering lists: avoids JS object
+  // pointer chasing inside the 17-heading inner loops and allocates nothing per
+  // decision. Safe single-threadedly: steerBot holds no reference past the call.
+  var MAX_THREATS = CFG.bot.maxThreats;
+  var MAX_BITES = 18;
+  var _tVx = new Float64Array(MAX_THREATS);
+  var _tVy = new Float64Array(MAX_THREATS);
+  var _tNeed = new Float64Array(MAX_THREATS);
+  var _tKey = new Float64Array(MAX_THREATS);
+  var _bUx = new Float64Array(MAX_BITES);
+  var _bUy = new Float64Array(MAX_BITES);
+  var _bVal = new Float64Array(MAX_BITES);
+  // Precomputed Chebyshev ring cell offsets (ring 0..8) for center-out grid scans.
+  // Visiting inner rings first primes top-K thresholds immediately and lets outer
+  // rings exit early once their minimum possible distance cannot beat worstKey/worstVal.
+  var _MAX_RING = 8;
+  var _RING_DX = [], _RING_DY = [], _RING_START = [0];
+  (function () {
+    _RING_DX.push(0); _RING_DY.push(0); _RING_START.push(1);
+    for (var r = 1; r <= _MAX_RING; r++) {
+      for (var dx = -r; dx <= r; dx++) { _RING_DX.push(dx); _RING_DY.push(-r); }
+      for (var dx2 = -r; dx2 <= r; dx2++) { _RING_DX.push(dx2); _RING_DY.push(r); }
+      for (var dy = -r + 1; dy <= r - 1; dy++) { _RING_DX.push(-r); _RING_DY.push(dy); }
+      for (var dy2 = -r + 1; dy2 <= r - 1; dy2++) { _RING_DX.push(r); _RING_DY.push(dy2); }
+      _RING_START.push(_RING_DX.length);
+    }
+  })();
   // Precomputed candidate heading offsets in center-out order (0, +1, -1, ...).
   // Evaluating straight-ahead first primes bestScore high so the danger upper-bound
   // prune rejects blocked headings early, and rotating by (cos(angle), sin(angle))
   // replaces 34 trig calls per decision with 2.
   var _HEADING_OFF = [], _HEADING_COS = [], _HEADING_SIN = [], _HEADING_PEN = [];
+  var _HALF_SPAN = 1.25;
+  var _END_COS = Math.cos(_HALF_SPAN), _END_SIN = Math.sin(_HALF_SPAN);
+  // Any pellet more than (_HALF_SPAN + arccos(0.2)) behind the snake can never
+  // reach dot > 0.2 on any candidate heading.
+  var _FOOD_REAR_COS2 = Math.pow(Math.cos(_HALF_SPAN + Math.acos(0.2)), 2);
   (function () {
-    var N = CFG.bot.headings, span = 2.5, mid = (N - 1) / 2, step = span / (N - 1);
+    var N = CFG.bot.headings, span = _HALF_SPAN * 2, mid = (N - 1) / 2, step = span / (N - 1);
     var order = [mid];
     for (var d = 1; d <= mid; d++) { order.push(mid + d); order.push(mid - d); }
     for (var i = 0; i < order.length; i++) {
@@ -334,215 +396,350 @@
 
   // ---------------------------------------------------------------- steering
   // Pick the safest, most profitable heading by scoring candidate angles.
-  // Everything a heading needs is precomputed once per decision — threat
-  // vectors relative to the head, pellet weights, and unit aim vectors —
-  // so the 17-heading loop is pure multiply-adds instead of recomputing
-  // the same distances and normalizations seventeen times over.
-  function steerBot(w, s, dt) {
+  // Everything a heading needs is precomputed once per decision — reachable
+  // forward threat vectors, top pellet unit vectors, and one combined linear
+  // aim vector — so the 17-heading loop is flat-array multiply-adds with an
+  // exact per-heading upper-bound prune.
+  function steerBot(w, s) {
     var cfg = CFG.bot, d = w.diffCfg;
-    var scanR = cfg.scanR * d.lookMul * (0.8 + s.personality * 0.5);
-    var probeLen = cfg.probeLen * d.lookMul;
+    // Skittish bots (personality 0) look slightly farther ahead; aggressive bots (1) cut closer.
+    var probeLen = cfg.probeLen * d.lookMul * (0.88 + (1 - s.personality) * 0.24);
+    var probeLen2 = probeLen * probeLen;
+    var invProbeLen = 1 / probeLen;
     var sx = s.x(), sy = s.y();
+    var baseC = Math.cos(s.angle), baseS = Math.sin(s.angle);
 
-    // 1. nearby enemy body segments (threats), as vectors relative to the head.
-    // The scan visits hundreds of body points per decision (the body is dense,
-    // and most of them are too far to steer by), so threats stays sorted by d2
-    // and capped at the closest maxThreats as it fills: a point farther than
-    // the worst kept one is dropped here, instead of being pooled, sorted over
-    // and truncated after the scan. The set and order are exactly what the
-    // sort-and-truncate left behind (equal distances keep scan order), and the
-    // full case reuses the evicted worst object, so no decision allocates.
-    var threats = _threatPool;
-    var tLen = 0, maxT = cfg.maxThreats, worstD2 = Infinity;
+    // 1. Nearby reachable enemy body segments (threats), sorted by effective
+    // distance key and capped at MAX_THREATS. Scan radius is bounded tightly to
+    // hypot(probeLen, maxNeed) — segments farther than that cannot intersect any
+    // heading ray (along <= probeLen && perp < need). Strictly-behind segments
+    // are rejected outright, and behind-the-head-plane segments carry a 4x key
+    // penalty so trailing snakes cannot evict lethal threats directly ahead.
+    var tLen = 0, worstKey = Infinity;
+    var safeRad = s.r + 26;
+    var maxNeed = safeRad + (w._maxSnakeR || 26);
+    var sr = Math.sqrt(probeLen2 + maxNeed * maxNeed);
     var sg = w.segGrid, sgInv = sg.inv, sgBias = sg.bias, sgSpan = sg.span, sgCells = sg.cells;
-    var sr = scanR + 60;
     var gx0 = ((sx - sr + sgBias) * sgInv) | 0, gx1 = ((sx + sr + sgBias) * sgInv) | 0;
     var gy0 = ((sy - sr + sgBias) * sgInv) | 0, gy1 = ((sy + sr + sgBias) * sgInv) | 0;
     if (gx0 < 0) gx0 = 0; if (gx1 >= sgSpan) gx1 = sgSpan - 1;
     if (gy0 < 0) gy0 = 0; if (gy1 >= sgSpan) gy1 = sgSpan - 1;
-    for (var gy = gy0; gy <= gy1; gy++) {
-      var grow = gy * sgSpan;
-      for (var gx = gx0; gx <= gx1; gx++) {
-        var bucket = sgCells[grow + gx];
+    var scx = ((sx + sgBias) * sgInv) | 0, scy = ((sy + sgBias) * sgInv) | 0;
+    if (scx < gx0) scx = gx0; else if (scx > gx1) scx = gx1;
+    if (scy < gy0) scy = gy0; else if (scy > gy1) scy = gy1;
+    var tMaxRing = Math.max(scx - gx0, gx1 - scx, scy - gy0, gy1 - scy);
+    if (tMaxRing > _MAX_RING) tMaxRing = _MAX_RING;
+    var sgCell = sg.cell;
+    for (var ring = 0; ring <= tMaxRing; ring++) {
+      if (tLen === MAX_THREATS && ring >= 2) {
+        // Subtract 70px slack for oncoming enemy head lookahead points
+        var minTD = (ring - 1) * sgCell - 70;
+        if (minTD > 0 && minTD * minTD >= worstKey) break;
+      }
+      var rs = _RING_START[ring], re = _RING_START[ring + 1];
+      for (var ri = rs; ri < re; ri++) {
+        var gx = scx + _RING_DX[ri], gy = scy + _RING_DY[ri];
+        if (gx < gx0 || gx > gx1 || gy < gy0 || gy > gy1) continue;
+        var bucket = sgCells[gy * sgSpan + gx];
         if (!bucket) continue;
         for (var bi = 0, blen = bucket.length; bi < blen; bi++) {
           var it = bucket[bi];
-          if (it.owner === s) continue;
+          var owner = it.owner;
+          if (owner === s || owner.dead) continue;
+          // segGrid indexes every 2nd point (13px) for collisions, whereas AI
+          // avoidance radius is >= 47px: keeping every 4th body point (26px) plus
+          // every head (idx === 0) halves dense-body work and doubles threat coverage.
+          if (it.idx > 0 && (it.idx & 2)) continue;
           var tvx = it.x - sx, tvy = it.y - sy;
           var td2 = tvx * tvx + tvy * tvy;
-          if (td2 >= worstD2) continue;
-          var lim = scanR + it.r;
-          if (td2 > lim * lim) continue;
-          if (tLen === maxT) {
-            var spare = threats[maxT - 1];   // the worst kept point: it is evicted below
-            spare.vx = tvx; spare.vy = tvy; spare.d2 = td2; spare.r = it.r;
-            var p = maxT - 1;
-            while (p > 0 && threats[p - 1].d2 > td2) { threats[p] = threats[p - 1]; p--; }
-            threats[p] = spare;
-            worstD2 = threats[maxT - 1].d2;
-          } else {
-            var tObj = threats[tLen];
-            if (!tObj) { tObj = { vx: 0, vy: 0, need: 0, d2: 0, r: 0 }; threats[tLen] = tObj; }
-            tObj.vx = tvx; tObj.vy = tvy; tObj.d2 = td2; tObj.r = it.r;
-            var p2 = tLen;
-            while (p2 > 0 && threats[p2 - 1].d2 > td2) { threats[p2] = threats[p2 - 1]; p2--; }
-            threats[p2] = tObj;
-            tLen++;
-            if (tLen === maxT) worstD2 = threats[maxT - 1].d2;
+          // keyD2 >= td2 always, so skip immediately if already worse than the cap
+          if (td2 >= worstKey && it.idx !== 0) continue;
+          var need = safeRad + it.r;
+          var reach2 = probeLen2 + need * need;
+          if (td2 < reach2 && td2 < worstKey) {
+            var fwd = tvx * baseC + tvy * baseS;
+            var keyD2 = td2;
+            var behindAll = false;
+            if (fwd <= 0) {
+              var lat = tvx * baseS - tvy * baseC;
+              if (fwd * _END_COS + (lat < 0 ? -lat : lat) * _END_SIN <= 0) behindAll = true;
+              else keyD2 = td2 * 4;
+            }
+            if (!behindAll && keyD2 < worstKey) {
+              var p;
+              if (tLen === MAX_THREATS) {
+                p = MAX_THREATS - 1;
+              } else {
+                p = tLen;
+                tLen++;
+              }
+              while (p > 0 && _tKey[p - 1] > keyD2) {
+                _tVx[p] = _tVx[p - 1]; _tVy[p] = _tVy[p - 1];
+                _tNeed[p] = _tNeed[p - 1]; _tKey[p] = _tKey[p - 1];
+                p--;
+              }
+              _tVx[p] = tvx; _tVy[p] = tvy; _tNeed[p] = need; _tKey[p] = keyD2;
+              if (tLen === MAX_THREATS) worstKey = _tKey[MAX_THREATS - 1];
+            }
+          }
+          // Project oncoming enemy heads 0.25s ahead so bots avoid head-on crashes.
+          if (it.idx === 0) {
+            var lead = owner.speed * (owner.boost ? CFG.snake.boostMul : 1) * 0.25;
+            var lvx = tvx + Math.cos(owner.angle) * lead;
+            var lvy = tvy + Math.sin(owner.angle) * lead;
+            var ld2 = lvx * lvx + lvy * lvy;
+            if (ld2 < reach2 && ld2 < worstKey) {
+              var lfwd = lvx * baseC + lvy * baseS;
+              var lKey = ld2;
+              var lBehind = false;
+              if (lfwd <= 0) {
+                var llat = lvx * baseS - lvy * baseC;
+                if (lfwd * _END_COS + (llat < 0 ? -llat : llat) * _END_SIN <= 0) lBehind = true;
+                else lKey = ld2 * 4;
+              }
+              if (!lBehind && lKey < worstKey) {
+                var lp;
+                if (tLen === MAX_THREATS) {
+                  lp = MAX_THREATS - 1;
+                } else {
+                  lp = tLen;
+                  tLen++;
+                }
+                while (lp > 0 && _tKey[lp - 1] > lKey) {
+                  _tVx[lp] = _tVx[lp - 1]; _tVy[lp] = _tVy[lp - 1];
+                  _tNeed[lp] = _tNeed[lp - 1]; _tKey[lp] = _tKey[lp - 1];
+                  lp--;
+                }
+                _tVx[lp] = lvx; _tVy[lp] = lvy; _tNeed[lp] = need; _tKey[lp] = lKey;
+                if (tLen === MAX_THREATS) worstKey = _tKey[MAX_THREATS - 1];
+              }
+            }
           }
         }
       }
     }
-    var safeRad = s.r + 26;
-    for (var t0 = 0; t0 < tLen; t0++) threats[t0].need = safeRad + threats[t0].r;
 
-    // 2. food to eat (capped: a bot only weighs the handful of pellets it can reach soon).
-    // each pellet collapses to a single weight times the heading dot product.
-    var bites = _bitePool;
-    var bLen = 0;
-    var scanR2 = cfg.foodScanR * cfg.foodScanR, invFoodScan = 1 / cfg.foodScanR;
-    var fg = w.foodGrid, fgInv = fg.inv, fgBias = fg.bias, fgSpan = fg.span, fgCells = fg.cells;
+    // 2. Top-K unbiased food scan in center-out ring order: eliminates NW cutoff
+    // bias, skips rear pellets that can never satisfy dot > 0.2 on any heading,
+    // and uses exact sqrt-free upper bounds to reject weaker pellets and outer rings.
+    var bLen = 0, minIdx = 0, worstRawVal = -1;
     var fr = cfg.foodScanR;
+    var scanR2 = fr * fr, invFoodScan = 1 / fr, invScanR2 = 1 / scanR2;
+    var fg = w.foodGrid, fgInv = fg.inv, fgBias = fg.bias, fgSpan = fg.span, fgCells = fg.cells;
     var fx0g = ((sx - fr + fgBias) * fgInv) | 0, fx1g = ((sx + fr + fgBias) * fgInv) | 0;
     var fy0g = ((sy - fr + fgBias) * fgInv) | 0, fy1g = ((sy + fr + fgBias) * fgInv) | 0;
     if (fx0g < 0) fx0g = 0; if (fx1g >= fgSpan) fx1g = fgSpan - 1;
     if (fy0g < 0) fy0g = 0; if (fy1g >= fgSpan) fy1g = fgSpan - 1;
-    foodScan:
-    for (var fy = fy0g; fy <= fy1g; fy++) {
-      var frow = fy * fgSpan;
-      for (var fx = fx0g; fx <= fx1g; fx++) {
-        var fbucket = fgCells[frow + fx];
+    var fcx = ((sx + fgBias) * fgInv) | 0, fcy = ((sy + fgBias) * fgInv) | 0;
+    if (fcx < fx0g) fcx = fx0g; else if (fcx > fx1g) fcx = fx1g;
+    if (fcy < fy0g) fcy = fy0g; else if (fcy > fy1g) fcy = fy1g;
+    var fMaxRing = Math.max(fcx - fx0g, fx1g - fcx, fcy - fy0g, fy1g - fcy);
+    if (fMaxRing > _MAX_RING) fMaxRing = _MAX_RING;
+    var fgCell = fg.cell, maxFoodV = w._maxFoodV || 6.0;
+    for (var fring = 0; fring <= fMaxRing; fring++) {
+      if (bLen === MAX_BITES && fring >= 2) {
+        var minFD = (fring - 1) * fgCell;
+        if (maxFoodV * (1 - minFD * invFoodScan) <= worstRawVal) break;
+      }
+      var frs = _RING_START[fring], fre = _RING_START[fring + 1];
+      for (var fri = frs; fri < fre; fri++) {
+        var fx = fcx + _RING_DX[fri], fy = fcy + _RING_DY[fri];
+        if (fx < fx0g || fx > fx1g || fy < fy0g || fy > fy1g) continue;
+        var fbucket = fgCells[fy * fgSpan + fx];
         if (!fbucket) continue;
         for (var fbi = 0, fblen = fbucket.length; fbi < fblen; fbi++) {
           var fd = fbucket[fbi];
           if (fd.eaten) continue;
           var fx0 = fd.x - sx, fy0 = fd.y - sy;
           var d2f = fx0 * fx0 + fy0 * fy0;
-          if (d2f < scanR2) {
-            var fl = Math.sqrt(d2f) || 1;
-            var bObj = bites[bLen];
-            if (!bObj) { bObj = { x: 0, y: 0, fl: 0, w: 0, minDot: 0 }; bites[bLen] = bObj; }
-            bObj.x = fx0; bObj.y = fy0; bObj.fl = fl; bObj.w = fd.v * 26 * (1 - fl * invFoodScan) / fl;
-            bObj.minDot = 0.2 * fl;   // the heading loop's dot threshold, folded in once
-            bLen++;
-            if (bLen >= 22) break foodScan;
+          if (d2f >= scanR2) continue;
+          var ffwd = fx0 * baseC + fy0 * baseS;
+          if (ffwd < 0 && ffwd * ffwd > _FOOD_REAR_COS2 * d2f) continue;
+          if (bLen === MAX_BITES && fd.v * (1 - d2f * invScanR2) <= worstRawVal) continue;
+          var fl = Math.sqrt(d2f) || 1;
+          var rawVal = fd.v * (1 - fl * invFoodScan);
+          if (bLen === MAX_BITES && rawVal <= worstRawVal) continue;
+          var slot = (bLen < MAX_BITES) ? bLen++ : minIdx;
+          var invFl = 1 / fl;
+          _bUx[slot] = fx0 * invFl;
+          _bUy[slot] = fy0 * invFl;
+          _bVal[slot] = rawVal * 26;
+          if (bLen === MAX_BITES) {
+            var wv = _bVal[0], wi = 0;
+            for (var m = 1; m < MAX_BITES; m++) {
+              if (_bVal[m] < wv) { wv = _bVal[m]; wi = m; }
+            }
+            minIdx = wi;
+            worstRawVal = wv * (1 / 26);
           }
         }
       }
     }
 
-    // 3. prey (a smaller snake worth hunting) and a hunter (worth fleeing) in
-    // one pass over the snakes — the two scans only ever disagreed on mass,
-    // so the second pass bought nothing but a second head read per snake
+    // 3. Prey (worth cutting off) and hunter (worth fleeing) in one pass over snakes.
     var prey = null, preyD2 = Infinity, hunter = null, hunterD2 = Infinity;
+    var minPreyMass = s.mass > 100 ? 22 : 0;
     for (var q = 0; q < w.snakes.length; q++) {
       var o = w.snakes[q];
       if (o === s || o.dead || o.grace > 0) continue;
-      var qdx = o.x() - sx, qdy = o.y() - sy;
+      var qdx = o.pts[0].x - sx, qdy = o.pts[0].y - sy;
       var qd2 = qdx * qdx + qdy * qdy;
-      if (o.mass < s.mass * 0.8) {
+      if (o.mass < s.mass * 0.8 && o.mass >= minPreyMass) {
         if (qd2 < 810000 && qd2 < preyD2) { preyD2 = qd2; prey = o; }
       } else if (o.mass > s.mass * 1.25) {
         if (qd2 < 490000 && qd2 < hunterD2) { hunterD2 = qd2; hunter = o; }
       }
     }
-    var preyD = Math.sqrt(preyD2), hunterD = Math.sqrt(hunterD2);
 
-    // unit aim vectors for the directional rewards: constant across headings
-    var huntX = 0, huntY = 0, huntW = 0;
+    // Combine linear directional terms (hunt + flee + center pull) into one vector
+    // before the heading loop: 1 dot product & 0 branches per heading instead of 3.
+    var dirX = 0, dirY = 0;
+    var huntX = 0, huntY = 0, preyD = Infinity;
     if (prey) {
-      var ipx = prey.x() + Math.cos(prey.angle) * preyD * 0.32 - sx;
-      var ipy = prey.y() + Math.sin(prey.angle) * preyD * 0.32 - sy;
+      preyD = Math.sqrt(preyD2);
+      var leadDist = Math.min(preyD * 0.32, 140);
+      var ipx = prey.pts[0].x + Math.cos(prey.angle) * leadDist - sx;
+      var ipy = prey.pts[0].y + Math.sin(prey.angle) * leadDist - sy;
       var il = Math.sqrt(ipx * ipx + ipy * ipy) || 1;
       huntX = ipx / il; huntY = ipy / il;
-      huntW = 26 + s.personality * 34;
+      var huntW = 26 + s.personality * 34;
+      // Avoid diving straight into a prey's nose at point-blank range
+      if (preyD < s.r + prey.r + 45) huntW *= 0.25;
+      dirX += huntX * huntW; dirY += huntY * huntW;
     }
-    var fleeX = 0, fleeY = 0, fleeW = 0;
+    var fleeX = 0, fleeY = 0, hunterD = Infinity;
     if (hunter) {
-      var hx0 = sx - hunter.x(), hy0 = sy - hunter.y();
-      var hl = Math.sqrt(hx0 * hx0 + hy0 * hy0) || 1;
+      hunterD = Math.sqrt(hunterD2);
+      var hx0 = sx - hunter.pts[0].x, hy0 = sy - hunter.pts[0].y;
+      var hl = hunterD || 1;
       fleeX = hx0 / hl; fleeY = hy0 / hl;
-      fleeW = 40 * (1 - hunterD / 700);
+      var fleeW = 40 * (1 - hunterD / 700);
+      // Half urgency if the larger snake is facing away from us
+      if (fleeX * Math.cos(hunter.angle) + fleeY * Math.sin(hunter.angle) < 0) fleeW *= 0.5;
+      dirX += fleeX * fleeW; dirY += fleeY * fleeW;
     }
-    var centerPull = 0, toCX = 0, toCY = 0;
+    var toCX = 0, toCY = 0;
     var dc = Math.sqrt(sx * sx + sy * sy);
+    var wallDist = (w.radius - s.r) - dc;
     if (dc > w.radius * 0.62) {
-      centerPull = (dc - w.radius * 0.62) / (w.radius * 0.38);
+      var centerW = 110 * ((dc - w.radius * 0.62) / (w.radius * 0.38));
+      // Steeply escalate inward pull near the lethal boundary so food cannot lure bots out
+      var wallMargin = 220 + s.r * 4;
+      if (wallDist < wallMargin) {
+        var wu = clamp(1 - wallDist / wallMargin, 0, 1);
+        centerW += wu * wu * 1800;
+      }
       var cl = dc || 1;
       toCX = -sx / cl; toCY = -sy / cl;
+      dirX += toCX * centerW; dirY += toCY * centerW;
     }
 
     var N = cfg.headings;
     var nThreats = tLen, nBites = bLen;
-    // upper bound on everything a heading can gain but danger: each bite pays at
-    // most w * fl (its dot never exceeds its length), hunt/flee pay at most
-    // their weights, and the center pull at most 110 * centerPull. Danger only
-    // grows as threats accumulate, so a heading whose danger alone caps it at
-    // or below the current best can be abandoned mid-scan — in a dense body
-    // most headings die on their first threat instead of walking all 34
-    var ub = 0;
-    for (var ubi = 0; ubi < nBites; ubi++) ub += bites[ubi].w * bites[ubi].fl;
-    if (prey) ub += huntW;
-    if (hunter) ub += fleeW;
-    if (centerPull > 0) ub += 110 * centerPull;
-    var best = s.angle, bestScore = -Infinity;
-    var baseC = Math.cos(s.angle), baseS = Math.sin(s.angle);
+    var foodUb = 0;
+    for (var ubi = 0; ubi < nBites; ubi++) foodUb += _bVal[ubi];
+
+    var wallProbe = Math.min(probeLen, 160 + s.r * 3 + (s.boost ? 70 : 0));
+    var wallLim = w.radius - s.r - 12;
+    var wallLim2 = wallLim * wallLim;
+    var checkWall = dc > wallLim - wallProbe;
+    var wallScale = 14 / Math.max(1, wallLim);
+
+    // Quadratic-urgency danger scale: matches close-range penalty at 26px thinned
+    // spacing while weighting imminent threats far higher than distant walls.
+    var dangerScale = 1.44 * invProbeLen;
+    var invDangerScale = 1 / dangerScale;
+
+    var best = s.angle, bestOff = 0, bestScore = -Infinity;
+    var bestDanger = 0, fwdDanger = 0, bestFoodScore = 0;
+    var bestC = baseC, bestS = baseS;
 
     for (var k = 0; k < N; k++) {
       var oc = _HEADING_COS[k], os = _HEADING_SIN[k];
       var ca = baseC * oc - baseS * os;
       var sa = baseS * oc + baseC * os;
 
-      // danger: closest approach of a threat along this heading
+      var wallPen = 0;
+      if (checkWall) {
+        var wpx = sx + ca * wallProbe, wpy = sy + sa * wallProbe;
+        var wp2 = wpx * wpx + wpy * wpy;
+        if (wp2 > wallLim2) wallPen = (wp2 - wallLim2) * wallScale;
+      }
+
+      // Exact per-heading non-food/non-danger score gives a tight upper bound
+      // before touching any threat or pellet.
+      var baseScore = dirX * ca + dirY * sa - _HEADING_PEN[k] - wallPen;
+      if (k > 0 && baseScore + foodUb <= bestScore) continue;
+      var maxDanger = k > 0 ? (baseScore + foodUb - bestScore) * invDangerScale : Infinity;
+
+      // danger: urgency-weighted closest approach of threats along this heading
       var danger = 0, dead = false;
       for (var t = 0; t < nThreats; t++) {
-        var th = threats[t];
-        var along = th.vx * ca + th.vy * sa;
+        var vx = _tVx[t], vy = _tVy[t];
+        var along = vx * ca + vy * sa;
         if (along <= 0 || along > probeLen) continue;
-        var perp = Math.abs(th.vx * sa - th.vy * ca);
-        if (perp < th.need) {
-          danger += (probeLen - along) * (th.need - perp) * 0.06;
-          if (-danger * 12 + ub <= bestScore) { dead = true; break; }
+        var perp = vx * sa - vy * ca;
+        if (perp < 0) perp = -perp;
+        var need = _tNeed[t];
+        if (perp < need) {
+          var rem = probeLen - along;
+          danger += rem * rem * (need - perp);
+          if (danger >= maxDanger) { dead = true; break; }
         }
       }
+      var scaledDanger = danger * dangerScale;
+      if (k === 0) fwdDanger = scaledDanger;
       if (dead) continue;
 
-      var score = -danger * 12;
-
-      // food: reward headings that point at value
+      // food: reward headings that point at high-value pellets
+      var foodScore = 0;
       for (var b2 = 0; b2 < nBites; b2++) {
-        var bite = bites[b2];
-        var dot = bite.x * ca + bite.y * sa;
-        if (dot > bite.minDot) score += bite.w * dot;
+        var dot = _bUx[b2] * ca + _bUy[b2] * sa;
+        if (dot > 0.2) foodScore += _bVal[b2] * dot;
       }
 
-      // hunt: aim at where the prey is going, not where it is
-      if (prey) score += (huntX * ca + huntY * sa) * huntW;
-
-      // flee: point away from bigger snakes
-      if (hunter) score += (fleeX * ca + fleeY * sa) * fleeW;
-
-      // stay inside the ring
-      if (centerPull > 0) score += (toCX * ca + toCY * sa) * 110 * centerPull;
-
-      // prefer small course corrections (smooth, lifelike steering)
-      score -= _HEADING_PEN[k];
-
-      if (score > bestScore) { bestScore = score; best = s.angle + _HEADING_OFF[k]; }
+      var score = baseScore - scaledDanger + foodScore;
+      if (score > bestScore) {
+        bestScore = score;
+        bestOff = _HEADING_OFF[k];
+        best = s.angle + bestOff;
+        bestDanger = scaledDanger;
+        bestFoodScore = foodScore;
+        bestC = ca;
+        bestS = sa;
+      }
     }
 
     s.aim = best;
 
-    // boost: burn length to close a gap, to escape, or to reach a fat pile
+    // boost: commit to short bursts when safe and actually aligned with the goal;
+    // suppress during sharp turns, danger on the chosen path, or near the wall
+    // (doubling speed doubles turning radius).
+    var safeToBoost = s.mass > CFG.snake.boostMinMass + 14 &&
+      bestDanger < 300 &&
+      (bestOff < 0 ? -bestOff : bestOff) < 0.55 &&
+      !(wallDist < 220 && (bestC * toCX + bestS * toCY) < 0.35);
+
     var wish = false;
-    if (s.mass > CFG.snake.boostMinMass + 14) {
-      if (prey && preyD < 520) wish = true;
-      if (hunter && hunterD < 300) wish = true;
-      if (danger > 30) wish = true;
-      if (bLen > 14) wish = true;
+    if (safeToBoost) {
+      if (prey && preyD < 500 && (bestC * huntX + bestS * huntY) > 0.5) wish = true;
+      if (hunter && hunterD < 280 && (bestC * fleeX + bestS * fleeY) > 0.3) wish = true;
+      if (fwdDanger > 360 && bestDanger < 120) wish = true;
+      if (bestFoodScore > 260) wish = true;
     }
-    s.boostWish = wish && Math.random() < d.boostAggro;
-    s.boost = s.boostWish;
+
+    if (!safeToBoost) {
+      s.boost = false;
+    } else if (s.boost) {
+      if (!wish && w.time >= s.boostUntil) s.boost = false;
+    } else if (wish && w.time >= s.boostCoolUntil) {
+      if (Math.random() < d.boostAggro) {
+        s.boost = true;
+        s.boostUntil = w.time + 0.35;
+      } else {
+        s.boostCoolUntil = w.time + 0.35;
+      }
+    }
   }
 
   // ---------------------------------------------------------------- bodies
@@ -933,7 +1130,7 @@
 
       if (s.bot) {
         s.think -= dt;
-        if (s.think <= 0) { steerBot(this, s, dt); s.think = 0.05 + Math.random() * 0.05; }
+        if (s.think <= 0) { steerBot(this, s); s.think = 0.05 + Math.random() * 0.05; }
       }
 
       // turning is limited, and big snakes turn slowly
@@ -962,32 +1159,8 @@
     }
 
     // --- index every body point (every 2nd point is dense enough)
-    var sg = this.segGrid, sgSpan = sg.span, sgInv = sg.inv, sgBias = sg.bias, sgCells = sg.cells, sgLive = sg.live;
-    sg.clear();
-    var pool = this.segPool, pn = 0;
-    for (i = 0; i < this.snakes.length; i++) {
-      s = this.snakes[i];
-      if (s.dead) continue;
-      var pts = s.pts, sr2 = s.r;
-      for (var j = 0; j < pts.length; j += 2) {
-        var pt = pts[j];
-        var it = pool[pn];
-        if (!it) { it = { x: 0, y: 0, r: 0, owner: null, idx: 0 }; pool[pn] = it; }
-        it.x = pt.x; it.y = pt.y; it.r = sr2; it.owner = s; it.idx = j;
-        var ix = ((pt.x + sgBias) * sgInv) | 0;
-        var iy = ((pt.y + sgBias) * sgInv) | 0;
-        if (ix < 0) ix = 0; else if (ix >= sgSpan) ix = sgSpan - 1;
-        if (iy < 0) iy = 0; else if (iy >= sgSpan) iy = sgSpan - 1;
-        var ci = iy * sgSpan + ix;
-        var sb = sgCells[ci];
-        if (sb) sb.push(it);
-        else { sb = [it]; sgCells[ci] = sb; sgLive.push(sb); }
-        pn++;
-      }
-    }
-    // Keep pooled wrappers alive to avoid GC churn, but drop stale snake refs
-    for (i = pn; i < this._segPoolPrev; i++) pool[i].owner = null;
-    this._segPoolPrev = pn;
+    this.rebuildSegGrid();
+    var sg = this.segGrid, sgSpan = sg.span, sgInv = sg.inv, sgBias = sg.bias, sgCells = sg.cells;
 
     // --- collisions
     var doomed = this._doomed;
